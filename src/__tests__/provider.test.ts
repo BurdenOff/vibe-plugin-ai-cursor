@@ -291,10 +291,10 @@ describe("CursorProvider", () => {
       const caps = provider.getCapabilities!();
 
       expect(caps.streaming).toBe(true);
-      expect(caps.vision).toBe(true);
+      expect(caps.vision).toBe(false);
       expect(caps.fileAttachments).toBe(true);
       expect(caps.toolUse).toBe(true);
-      expect(caps.mcpSupport).toBe(true);
+      expect(caps.mcpSupport).toBe(false);
       expect(caps.cancelSupport).toBe(true);
       expect(caps.modelListing).toBe(true);
     });

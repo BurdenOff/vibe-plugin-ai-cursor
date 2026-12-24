@@ -1072,10 +1072,14 @@ class CursorProvider implements AIAgentProvider {
     const mode = this.getMode();
     return {
       streaming: mode === "sdk",
-      vision: mode === "sdk",
+      // Attached files are added to the prompt as text, so no image input.
+      vision: false,
       fileAttachments: true,
+      // The local Cursor agent runs its own file and shell tools in the
+      // session's working directory.
       toolUse: mode === "sdk",
-      mcpSupport: mode === "sdk",
+      // MCP servers are not passed to the agent by this plugin.
+      mcpSupport: false,
       voiceMode: false,
       cancelSupport: mode === "sdk",
       modelListing: true,
