@@ -24,6 +24,17 @@ AI **providers** implement the `AIProvider` contract from `@vibecontrols/vibe-pl
 
 This package is a **provider** registered against the `@vibecontrols/vibe-plugin-ai` meta plugin. Install the meta plugin first; this provider plugs into it.
 
+## Configure
+
+| Mode                            | When it is used                         | What you need                                                                                                                                                                                                                                                                                                               |
+| ------------------------------- | --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| SDK (default when a key is set) | `CURSOR_API_KEY` is set                 | A Cursor API key, stored in the agent config (`CURSOR_API_KEY`) or the environment. The plugin runs a local Cursor agent through `@cursor/sdk` in the session's working directory.                                                                                                                                          |
+| CLI                             | No key, but the Cursor CLI is installed | The Cursor CLI (`agent`, installed together with its legacy name `cursor-agent`, which the plugin calls). The prerequisite route installs it with the official installer: `curl https://cursor.com/install -fsS \| bash` on macOS and Linux, `irm 'https://cursor.com/install?win32=true' \| iex` in PowerShell on Windows. |
+
+Each agent profile keeps its own key, sessions and settings. In CLI mode the profile's key is passed to the CLI in its environment (`CURSOR_API_KEY`), never on the command line. Full-auto sessions add `--force`.
+
+Docs: Cursor CLI <https://cursor.com/cli>, TypeScript SDK <https://cursor.com/docs/api/sdk/typescript>.
+
 ## Upstream
 
 - **Cursor Agent** — <https://cursor.com/>
@@ -31,8 +42,8 @@ This package is a **provider** registered against the `@vibecontrols/vibe-plugin
 ## More
 
 - npm: <https://www.npmjs.com/package/@vibecontrols/vibe-plugin-ai-cursor>
-- Source: <https://github.com/algoshred/vibe-plugin-ai-cursor>
-- Plugin contract / SDK: <https://github.com/algoshred/vibecontrols-plugin-sdk>
+- Source: <https://github.com/BurdenOff/vibe-plugin-ai-cursor>
+- Plugin contract / SDK: <https://github.com/BurdenOff/vibecontrols-plugin-sdk>
 - Plugin catalogue: <https://vibecontrols.com/plugins/ai-cursor>
 
 <!-- VIBECONTROLS_OSS_BODY_END -->
@@ -47,8 +58,8 @@ This package is a **provider** registered against the `@vibecontrols/vibe-plugin
 
 - Website: <https://vibecontrols.com>
 - Documentation: <https://docs.vibecontrols.com>
-- Plugin SDK: <https://github.com/algoshred/vibecontrols-plugin-sdk>
-- All plugins: <https://github.com/algoshred?q=vibe-plugin-&type=all>
+- Plugin SDK: <https://github.com/BurdenOff/vibecontrols-plugin-sdk>
+- All plugins: <https://github.com/BurdenOff?q=vibe-plugin-&type=all>
 
 ## Credits
 

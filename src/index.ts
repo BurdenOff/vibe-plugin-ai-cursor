@@ -10,6 +10,9 @@
  * binary is found, error if neither is available.
  */
 
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { Elysia } from "elysia";
 import type {
   HostServices,
@@ -59,18 +62,9 @@ interface AIFileAttachment {
 }
 
 type AISessionStatus =
-  | "active"
-  | "idle"
-  | "processing"
-  | "error"
-  | "terminated";
+  "active" | "idle" | "processing" | "error" | "terminated";
 type AILogType =
-  | "input"
-  | "output"
-  | "thinking"
-  | "event"
-  | "error"
-  | "metadata";
+  "input" | "output" | "thinking" | "event" | "error" | "metadata";
 
 /** Per-session autonomy. Note: cursor-agent only honours `fullAuto` (→`--force`);
  *  `plan` and `acceptEdits` are propose-only at the CLI and behave identically. */
@@ -285,6 +279,12 @@ function resolveCursorAgentCmd(): string {
       ? Bun.which(CLI_COMMAND, { PATH: process.env.PATH })
       : null;
   if (found) return found;
+  // The official installer links the CLI into ~/.local/bin, which is often not
+  // on the agent's PATH (a service or a shell that has not re-read its profile).
+  if (process.platform !== "win32") {
+    const installed = join(homedir(), ".local", "bin", CLI_COMMAND);
+    if (existsSync(installed)) return installed;
+  }
   return platformExeName(CLI_COMMAND);
 }
 // Cursor's well-known model IDs. The SDK accepts an optional ModelSelection
@@ -292,14 +292,24 @@ function resolveCursorAgentCmd(): string {
 const DEFAULT_MODEL = "auto";
 const API_PREFIX = `/api/ai-${PROVIDER_NAME}`;
 const SUPPORTED_MODES: ProviderMode[] = ["sdk", "cli"];
-// Per https://cursor.com/docs/cli/overview the canonical install is:
-//   curl https://cursor.com/install -fsS | bash
-// We invoke it via `bash -lc` so the pipeline executes correctly.
-const CLI_INSTALL_COMMAND = [
+// The Cursor CLI installer (checked 2026-12-24): https://cursor.com/install
+// installs the CLI as `agent` and keeps `cursor-agent` as its legacy name; the
+// plugin calls `cursor-agent` because `agent` is too generic to find safely on
+// PATH. macOS and Linux run the bash installer, Windows the PowerShell one.
+const CLI_INSTALL_COMMAND_POSIX = [
   "bash",
   "-lc",
   "curl https://cursor.com/install -fsS | bash",
 ];
+const CLI_INSTALL_COMMAND_WINDOWS = [
+  "powershell.exe",
+  "-NoProfile",
+  "-ExecutionPolicy",
+  "Bypass",
+  "-Command",
+  "irm 'https://cursor.com/install?win32=true' | iex",
+];
+const CLI_DOCS_URL = "https://cursor.com/cli";
 
 // Conservative default model catalog. Cursor's actual list is account-scoped
 // and reachable via Cursor.models.list() at runtime; this static list is what
@@ -604,6 +614,27 @@ class CursorSdkAdapter implements ProviderAdapter {
 
 class CursorCliAdapter implements ProviderAdapter {
   readonly mode: ProviderMode = "cli";
+  private resolveAuth: CursorAuthResolver;
+
+  constructor(resolveAuth: CursorAuthResolver) {
+    this.resolveAuth = resolveAuth;
+  }
+
+  /**
+   * Environment for one CLI process. The API key of the profile that owns
+   * this adapter goes in CURSOR_API_KEY (never on the command line), so two
+   * profiles of one agent never use each other's Cursor account.
+   */
+  private async buildEnv(): Promise<Record<string, string>> {
+    const env: Record<string, string> = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (typeof v === "string") env[k] = v;
+    }
+    const apiKey = await this.resolveAuth();
+    if (apiKey) env["CURSOR_API_KEY"] = apiKey;
+    else delete env["CURSOR_API_KEY"];
+    return env;
+  }
 
   private buildCliArgs(config: AISessionConfig, prompt: string): string[] {
     const args: string[] = [];
@@ -635,6 +666,7 @@ class CursorCliAdapter implements ProviderAdapter {
       stdout: "pipe",
       stderr: "pipe",
       cwd: config.workingDirectory || process.cwd(),
+      env: await this.buildEnv(),
       timeout: (config.providerConfig?.["timeoutMs"] as number) || 300_000,
     });
 
@@ -749,6 +781,26 @@ class CursorProvider implements AIAgentProvider {
       .catch(() => {});
   }
 
+  /** Ends every session of this profile; one failing session does not stop the rest. */
+  async destroyAllSessions(): Promise<void> {
+    await Promise.all(
+      Array.from(this.sessions.keys()).map((id) =>
+        this.destroySession(id).catch(() => {}),
+      ),
+    );
+  }
+
+  /** Drops every per-profile reference so a stopped profile keeps nothing in memory. */
+  dispose(): void {
+    this.sessions.clear();
+    this.cachedApiKey = undefined;
+    this.adapter = null;
+    this.activeMode = null;
+    this.hostServices = null;
+    this.logIngester = null;
+    this.logger = null;
+  }
+
   getSupportedModes(): ProviderMode[] {
     return [...SUPPORTED_MODES];
   }
@@ -822,7 +874,7 @@ class CursorProvider implements AIAgentProvider {
     this.adapter =
       mode === "sdk"
         ? new CursorSdkAdapter(() => this.resolveAuth())
-        : new CursorCliAdapter();
+        : new CursorCliAdapter(() => this.resolveAuth());
     this.activeMode = mode;
     this.log("info", `Adapter initialized in ${mode} mode`);
     return this.adapter;
@@ -1020,10 +1072,14 @@ class CursorProvider implements AIAgentProvider {
     const mode = this.getMode();
     return {
       streaming: mode === "sdk",
-      vision: mode === "sdk",
+      // Attached files are added to the prompt as text, so no image input.
+      vision: false,
       fileAttachments: true,
+      // The local Cursor agent runs its own file and shell tools in the
+      // session's working directory.
       toolUse: mode === "sdk",
-      mcpSupport: mode === "sdk",
+      // MCP servers are not passed to the agent by this plugin.
+      mcpSupport: false,
       voiceMode: false,
       cancelSupport: mode === "sdk",
       modelListing: true,
@@ -1278,28 +1334,11 @@ function createPrereqsRoutes() {
         };
       }
 
-      // The canonical installer (`curl … | bash`) relies on bash, which is not
-      // present on native Windows. Don't spawn bash there — point the user at
-      // the official Windows install method instead.
-      if (process.platform === "win32") {
-        return {
-          ok: false,
-          installed: [],
-          pendingSudo: [],
-          errors: [
-            {
-              name: CLI_COMMAND,
-              message:
-                `Automatic ${DISPLAY_NAME} CLI installation is not supported on ` +
-                `native Windows. Install the Cursor CLI manually by running ` +
-                `\`npm install -g cursor-agent\` (or follow the official guide at ` +
-                `https://cursor.com/docs/cli/overview), then retry.`,
-            },
-          ],
-        };
-      }
-
-      const proc = Bun.spawnSync(CLI_INSTALL_COMMAND, {
+      const installCommand =
+        process.platform === "win32"
+          ? CLI_INSTALL_COMMAND_WINDOWS
+          : CLI_INSTALL_COMMAND_POSIX;
+      const proc = Bun.spawnSync(installCommand, {
         timeout: 180_000,
         stdout: "pipe",
         stderr: "pipe",
@@ -1320,8 +1359,9 @@ function createPrereqsRoutes() {
           {
             name: CLI_COMMAND,
             message:
-              proc.stderr.toString().trim() ||
-              `Run manually: ${CLI_INSTALL_COMMAND.join(" ")}`,
+              `${proc.stderr.toString().trim() || `${DISPLAY_NAME} CLI installer exited with code ${proc.exitCode}`}. ` +
+              `Install it by hand with \`${installCommand.slice(-1)[0]}\` ` +
+              `(see ${CLI_DOCS_URL}), then retry.`,
           },
         ],
       };
@@ -1329,53 +1369,77 @@ function createPrereqsRoutes() {
 }
 
 const PLUGIN_NAME = "cursor";
-const PLUGIN_VERSION = "1.0.0";
 
-const provider = new CursorProvider();
-
-const lifecycle = createLifecycleHooks({
-  name: PLUGIN_NAME,
-  telemetryEventName: "ai.provider.ready",
-  onInit: (hostServices: HostServices) => {
-    provider.setHostServices(hostServices);
-    new TelemetryEmitter(PLUGIN_NAME, PLUGIN_VERSION, hostServices).emit(
-      "ai.provider.ready",
-      { provider: PLUGIN_NAME },
-    );
-  },
-  onShutdown: () => {
-    for (const [id] of (provider as CursorProvider)["sessions"]) {
-      provider.destroySession(id).catch(() => {});
+/** The version in package.json, so `vibe plugin list` shows the released version (BOFF-25807). */
+function readPackageVersion(): string {
+  try {
+    const pkgPath = new URL("../package.json", import.meta.url);
+    const parsed = JSON.parse(readFileSync(pkgPath, "utf-8")) as {
+      version?: unknown;
+    };
+    if (typeof parsed.version === "string" && parsed.version.trim()) {
+      return parsed.version.trim();
     }
-  },
-});
+  } catch {
+    /* fallback below if package.json is unavailable */
+  }
+  return "0.0.0";
+}
+
+const PLUGIN_VERSION = readPackageVersion();
 
 type CursorVibePlugin = VibePlugin & {
   providers?: { ai?: AIAgentProvider };
 };
 
-export const createPlugin = (_ctx: ProfileContext): CursorVibePlugin => ({
-  capabilities: {
-    secrets: "read",
-    subprocess: true,
-    gateway: false,
-    telemetry: true,
-  },
-  name: PLUGIN_NAME,
-  version: PLUGIN_VERSION,
-  description:
-    "Cursor AI agent provider for VibeControls (dual-mode: SDK + CLI)",
-  tags: ["provider", "integration"],
-  apiPrefix: API_PREFIX,
-  prerequisites: [
-    {
-      name: CLI_COMMAND,
-      kind: "binary",
-      requiresSudo: false,
+/**
+ * One provider per profile: each profile gets its own sessions, cached
+ * credentials, adapter and lifecycle, and stopping one profile leaves the
+ * others running (BOFF-25808, the same fix as BOFF-17650 for the other
+ * providers).
+ */
+export const createPlugin = (_ctx: ProfileContext): CursorVibePlugin => {
+  const provider = new CursorProvider();
+
+  const lifecycle = createLifecycleHooks({
+    name: PLUGIN_NAME,
+    telemetryEventName: "ai.provider.ready",
+    onInit: (hostServices: HostServices) => {
+      provider.setHostServices(hostServices);
+      new TelemetryEmitter(PLUGIN_NAME, PLUGIN_VERSION, hostServices).emit(
+        "ai.provider.ready",
+        { provider: PLUGIN_NAME },
+      );
     },
-  ],
-  providers: { ai: provider },
-  createRoutes: () => createPrereqsRoutes(),
-  onServerStart: lifecycle.onServerStart,
-  onServerStop: lifecycle.onServerStop,
-});
+    onShutdown: async () => {
+      await provider.destroyAllSessions();
+      provider.dispose();
+    },
+  });
+
+  return {
+    capabilities: {
+      secrets: "read",
+      subprocess: true,
+      gateway: false,
+      telemetry: true,
+    },
+    name: PLUGIN_NAME,
+    version: PLUGIN_VERSION,
+    description:
+      "Cursor AI agent provider for VibeControls (dual-mode: SDK + CLI)",
+    tags: ["provider", "integration"],
+    apiPrefix: API_PREFIX,
+    prerequisites: [
+      {
+        name: CLI_COMMAND,
+        kind: "binary",
+        requiresSudo: false,
+      },
+    ],
+    providers: { ai: provider },
+    createRoutes: () => createPrereqsRoutes(),
+    onServerStart: lifecycle.onServerStart,
+    onServerStop: lifecycle.onServerStop,
+  };
+};

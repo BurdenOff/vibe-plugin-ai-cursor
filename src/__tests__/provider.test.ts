@@ -291,10 +291,10 @@ describe("CursorProvider", () => {
       const caps = provider.getCapabilities!();
 
       expect(caps.streaming).toBe(true);
-      expect(caps.vision).toBe(true);
+      expect(caps.vision).toBe(false);
       expect(caps.fileAttachments).toBe(true);
       expect(caps.toolUse).toBe(true);
-      expect(caps.mcpSupport).toBe(true);
+      expect(caps.mcpSupport).toBe(false);
       expect(caps.cancelSupport).toBe(true);
       expect(caps.modelListing).toBe(true);
     });
@@ -390,6 +390,58 @@ describe("CursorProvider", () => {
           { filename: "f.txt", mimeType: "text/plain", content: "x", size: 1 },
         ]),
       ).rejects.toThrow("not found");
+    });
+  });
+  describe("streamPrompt (SDK)", () => {
+    it("streams assistant text then done, and records usage", async () => {
+      const session = await provider.createSession({
+        ...sessionConfig,
+        systemPrompt: "Be brief.",
+        model: "gpt-5",
+      });
+      const chunks: { type: string; content: string }[] = [];
+      const result = await provider.streamPrompt!(
+        session.id,
+        "Hi",
+        [{ id: "c1", type: "selection", content: "ctx" }],
+        (c) => chunks.push(c),
+      );
+      expect(result.content).toBe("Hello from Cursor");
+      expect(chunks.map((c) => c.type)).toEqual(["text", "done"]);
+      const stats = await provider.getUsageStats(session.id);
+      expect(stats.requestCount).toBe(1);
+    });
+
+    it("works without a chunk callback", async () => {
+      const session = await provider.createSession(sessionConfig);
+      const result = await provider.streamPrompt!(session.id, "Hi");
+      expect(result.content).toBe("Hello from Cursor");
+    });
+  });
+
+  describe("sdkOneShot and launch spec", () => {
+    it("answers a one-shot prompt through the SDK", async () => {
+      const out = await provider.sdkOneShot({ prompt: "ping" });
+      expect(out.text).toBe("Hello from Cursor");
+    });
+
+    it("launches the CLI with the configured key in the environment", () => {
+      expect(provider.getCliLaunchSpec()).toEqual({
+        binary: "cursor-agent",
+        env: { CURSOR_API_KEY: "test-key-123" },
+      });
+    });
+  });
+
+  describe("healthCheck without a key", () => {
+    it("explains how to set the key", async () => {
+      delete process.env["CURSOR_API_KEY"];
+      const fresh = createPlugin({ name: "nokey", dataDir: "/tmp" }).providers!
+        .ai!;
+      fresh.setMode!("sdk");
+      const health = await fresh.healthCheck();
+      expect(health.ok).toBe(false);
+      expect(health.message).toContain("CURSOR_API_KEY");
     });
   });
 });
