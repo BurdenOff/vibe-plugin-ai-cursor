@@ -18,6 +18,7 @@ import { createPlugin } from "../index.js";
 
 const FAKE = `#!/bin/sh
 if [ "$1" = "--version" ]; then echo "2026.12.23-fake"; exit 0; fi
+argv="$*"
 model=""; force=no; prompt=""; trust=no; mode=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -26,12 +27,18 @@ while [ $# -gt 0 ]; do
     --force) force=yes; shift ;;
     --print) shift ;;
     --trust) trust=yes; shift ;;
-    --) prompt="$2"; shift 2 ;;
+    --) echo "prompt leaked to argv" >&2; exit 8 ;;
     -*) echo "error: unknown option '$1'" >&2; exit 1 ;;
-    *) shift ;;
+    *) echo "prompt leaked to argv" >&2; exit 8 ;;
   esac
 done
+# Like cursor-agent: no prompt argument and stdin not a terminal, so the
+# prompt is read from stdin.
+if [ -t 0 ]; then echo "stdin is a terminal" >&2; exit 7; fi
+prompt="$(cat)"
 if [ "$trust" != "yes" ]; then echo "Workspace Trust Required" >&2; exit 1; fi
+# Only in a folder the test chose, never in the repository.
+printf '%s' "$argv" > "$(pwd)/argv.txt"
 if [ "$model" = "broken" ]; then echo "unknown model" >&2; exit 4; fi
 if [ "$model" = "slow" ]; then echo $$ > "$(pwd)/cli.pid"; exec sleep 30; fi
 case "$*$prompt" in *synth-key*) echo "key leaked to argv" >&2; exit 9 ;; esac
@@ -117,7 +124,7 @@ describe.skipIf(process.platform === "win32")(
       await plugin.onServerStop?.(hs);
     });
 
-    it("trusts the workspace and keeps a prompt that starts with dashes as the prompt", async () => {
+    it("trusts the workspace and passes a prompt that starts with dashes on stdin", async () => {
       const { plugin, hs, ai } = await start();
       const session = await ai.createSession({
         name: "cli-context",
@@ -131,6 +138,23 @@ describe.skipIf(process.platform === "win32")(
       expect(reply.content).toBe(
         "key=none model= force=no prompt=--- Context (conversation): --- what did I say?",
       );
+      await plugin.onServerStop?.(hs);
+    });
+
+    it("keeps the prompt out of the process list (BOFF-36239)", async () => {
+      const { plugin, hs, ai } = await start();
+      const work = mkdtempSync(join(tmpdir(), "vibe-cursor-argv-"));
+      const session = await ai.createSession({
+        name: "cli-argv",
+        agentType: "cursor",
+        workingDirectory: work,
+      });
+      const reply = await ai.sendPrompt(session.id, "private-prompt-36239");
+      expect(reply.content).toContain("prompt=private-prompt-36239");
+      const argv = readFileSync(join(work, "argv.txt"), "utf8");
+      expect(argv).toContain("--print");
+      expect(argv).not.toContain("private-prompt-36239");
+      rmSync(work, { recursive: true, force: true });
       await plugin.onServerStop?.(hs);
     });
 
@@ -193,6 +217,36 @@ describe.skipIf(process.platform === "win32")(
       expect(alive).toBe(false);
       rmSync(work, { recursive: true, force: true });
       await plugin.onServerStop?.(hs);
+    });
+
+    it("stops the CLI process when the plugin stops (BOFF-36239)", async () => {
+      const { plugin, hs, ai } = await start();
+      const work = mkdtempSync(join(tmpdir(), "vibe-cursor-stop-"));
+      const session = await ai.createSession({
+        name: "cli-stop",
+        agentType: "cursor",
+        model: "slow",
+        workingDirectory: work,
+      });
+      const pending = ai.sendPrompt(session.id, "take your time");
+      const pidFile = join(work, "cli.pid");
+      for (let i = 0; i < 100 && !existsSync(pidFile); i++) {
+        await Bun.sleep(20);
+      }
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      await plugin.onServerStop?.(hs);
+      await expect(pending).rejects.toThrow("Request cancelled");
+      let alive = true;
+      for (let i = 0; i < 100 && alive; i++) {
+        try {
+          process.kill(pid, 0);
+          await Bun.sleep(20);
+        } catch {
+          alive = false;
+        }
+      }
+      expect(alive).toBe(false);
+      rmSync(work, { recursive: true, force: true });
     });
 
     it("streams the CLI reply as one text chunk followed by done", async () => {
