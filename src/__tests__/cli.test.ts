@@ -18,7 +18,7 @@ import { createPlugin } from "../index.js";
 
 const FAKE = `#!/bin/sh
 if [ "$1" = "--version" ]; then echo "2026.12.23-fake"; exit 0; fi
-printf '%s' "$*" > "$(pwd)/argv.txt"
+argv="$*"
 model=""; force=no; prompt=""; trust=no; mode=""
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -37,6 +37,8 @@ done
 if [ -t 0 ]; then echo "stdin is a terminal" >&2; exit 7; fi
 prompt="$(cat)"
 if [ "$trust" != "yes" ]; then echo "Workspace Trust Required" >&2; exit 1; fi
+# Only in a folder the test chose, never in the repository.
+printf '%s' "$argv" > "$(pwd)/argv.txt"
 if [ "$model" = "broken" ]; then echo "unknown model" >&2; exit 4; fi
 if [ "$model" = "slow" ]; then echo $$ > "$(pwd)/cli.pid"; exec sleep 30; fi
 case "$*$prompt" in *synth-key*) echo "key leaked to argv" >&2; exit 9 ;; esac
