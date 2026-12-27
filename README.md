@@ -37,6 +37,10 @@ A session without a chosen model uses Cursor's `default` model (the account's de
 
 Docs: Cursor CLI <https://cursor.com/cli>, TypeScript SDK <https://cursor.com/docs/api/sdk/typescript>.
 
+## Privacy of prompts in CLI mode
+
+In CLI mode the plugin hands the prompt, including the conversation context from the second message on, to `cursor-agent --print` on standard input. It never puts the prompt on the command line, so other users of the same machine cannot read it in the process list (`ps`, `/proc/<pid>/cmdline`). `cursor-agent` reads the prompt from standard input when it gets no prompt argument; this was checked with `cursor-agent` 2026.09.18. Update an older `cursor-agent` with `cursor-agent update` if it answers with an empty prompt.
+
 ## Upstream
 
 - **Cursor Agent** — <https://cursor.com/>

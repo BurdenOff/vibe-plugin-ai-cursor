@@ -825,7 +825,7 @@ class CursorCliAdapter implements ProviderAdapter {
     return env;
   }
 
-  private buildCliArgs(config: AISessionConfig, prompt: string): string[] {
+  private buildCliArgs(config: AISessionConfig): string[] {
     const args: string[] = [];
     // "default" (and an empty model) lets cursor-agent use the account's
     // default model; any other id, including the CLI's own "auto", is passed.
@@ -843,10 +843,12 @@ class CursorCliAdapter implements ProviderAdapter {
     // CLI would run in the agent's own directory, which nobody picked, so it
     // is not trusted on the user's behalf; the CLI then decides itself.
     if (chosenWorkingDirectory(config)) args.push("--trust");
-    // `--` ends the options, so a prompt that starts with dashes (the
-    // conversation context, "--- Context ... ---", from the second message
-    // on) is not read as an unknown option.
-    args.push("--", prompt);
+    // No prompt here: it goes on stdin (see sendPrompt). A prompt in the
+    // argument list, as `-- <prompt>` before, is readable by every local user
+    // in the process list (`ps`, `/proc/<pid>/cmdline`) while the CLI runs,
+    // and from the second message on it holds the whole conversation context
+    // (BOFF-36239). cursor-agent reads the prompt from stdin when it gets no
+    // prompt argument and stdin is not a terminal.
     return args;
   }
 
@@ -867,9 +869,13 @@ class CursorCliAdapter implements ProviderAdapter {
     const finalPrompt = config.systemPrompt
       ? `${config.systemPrompt}\n\n${prompt}`
       : prompt;
-    const args = this.buildCliArgs(config, finalPrompt);
+    const args = this.buildCliArgs(config);
 
     const proc = Bun.spawn([resolveCursorAgentCmd(), ...args], {
+      // The prompt and then end-of-input; never in the argument list, where
+      // other local users could read it (BOFF-36239). A prompt that starts
+      // with dashes (the conversation context) is no option on stdin either.
+      stdin: new TextEncoder().encode(finalPrompt),
       stdout: "pipe",
       stderr: "pipe",
       cwd: chosenWorkingDirectory(config) ?? process.cwd(),
