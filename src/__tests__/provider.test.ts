@@ -69,7 +69,12 @@ mock.module("@cursor/sdk", () => {
   return { Agent, Cursor };
 });
 
-const { createPlugin } = await import("../index.js");
+const { createPlugin, resolveCursorModelId, toCursorModelInfos } =
+  await import("../index.js");
+const sdkMock = (await import("@cursor/sdk")) as unknown as {
+  Agent: { create: ReturnType<typeof mock> };
+  Cursor: { models: { list: ReturnType<typeof mock> } };
+};
 const vibePlugin = createPlugin({ name: "test", dataDir: "/tmp" });
 
 // Extract the provider from the plugin
@@ -210,7 +215,7 @@ describe("CursorProvider", () => {
       const response = await provider.sendPrompt(session.id, "What is 2+2?");
 
       expect(response.content).toBe("Hello from Cursor");
-      expect(response.model).toBe("auto");
+      expect(response.model).toBe("default");
       expect(response.inputTokens).toBeGreaterThan(0);
       expect(response.outputTokens).toBeGreaterThan(0);
       expect(response.durationMs).toBeGreaterThanOrEqual(0);
@@ -339,10 +344,10 @@ describe("CursorProvider", () => {
       expect(models.length).toBeGreaterThanOrEqual(2);
       expect(models.every((m) => m.provider === "cursor")).toBe(true);
 
-      const auto = models.find((m) => m.id === "auto");
-      expect(auto).toBeDefined();
-      expect(auto!.supportsStreaming).toBe(true);
-      expect(auto!.contextWindow).toBe(200_000);
+      const def = models.find((m) => m.id === "default");
+      expect(def).toBeDefined();
+      expect(def!.supportsStreaming).toBe(true);
+      expect(def!.contextWindow).toBe(200_000);
     });
 
     it("returns a copy (not the internal array)", async () => {
@@ -443,5 +448,105 @@ describe("CursorProvider", () => {
       expect(health.ok).toBe(false);
       expect(health.message).toContain("CURSOR_API_KEY");
     });
+  });
+});
+
+// ── Model selection (BOFF-25808 live check, 27 December 2026) ─────────
+
+describe("Cursor model selection", () => {
+  const lastCreateOptions = (): Record<string, unknown> => {
+    const calls = sdkMock.Agent.create.mock.calls;
+    return calls[calls.length - 1]![0] as Record<string, unknown>;
+  };
+
+  beforeEach(() => {
+    process.env["CURSOR_API_KEY"] = "test-key-123";
+    provider.setMode!("sdk");
+  });
+
+  it("maps an empty, auto or default model to Cursor's default model", () => {
+    expect(resolveCursorModelId(undefined)).toBe("default");
+    expect(resolveCursorModelId("")).toBe("default");
+    expect(resolveCursorModelId("  ")).toBe("default");
+    expect(resolveCursorModelId("auto")).toBe("default");
+    expect(resolveCursorModelId("default")).toBe("default");
+    expect(resolveCursorModelId(" composer-2.5 ")).toBe("composer-2.5");
+  });
+
+  it("always sends an explicit model to a local SDK agent", async () => {
+    const session = await provider.createSession({
+      name: "no-model",
+      agentType: "cursor",
+      providerConfig: { sessionId: `no-model-${Date.now()}` },
+    });
+    const reply = await provider.sendPrompt(session.id, "hi");
+    expect(lastCreateOptions()["model"]).toEqual({ id: "default" });
+    expect(reply.model).toBe("default");
+  });
+
+  it("passes a chosen model id through unchanged", async () => {
+    const session = await provider.createSession({
+      name: "chosen",
+      agentType: "cursor",
+      model: "claude-opus-5-5",
+      providerConfig: { sessionId: `chosen-${Date.now()}` },
+    });
+    await provider.sendPrompt(session.id, "hi");
+    expect(lastCreateOptions()["model"]).toEqual({ id: "claude-opus-5-5" });
+  });
+
+  it("sends the default model on the streaming path too", async () => {
+    const session = await provider.createSession({
+      name: "stream-auto",
+      agentType: "cursor",
+      model: "auto",
+      providerConfig: { sessionId: `stream-auto-${Date.now()}` },
+    });
+    await provider.streamPrompt!(session.id, "hi", undefined, () => {});
+    expect(lastCreateOptions()["model"]).toEqual({ id: "default" });
+  });
+
+  it("lists the account's models when Cursor allows it and caches them", async () => {
+    sdkMock.Cursor.models.list.mockClear();
+    sdkMock.Cursor.models.list.mockImplementationOnce(async () => [
+      { id: "composer-2.5", displayName: "Composer 2.5" },
+      { id: "grok-4.7" },
+      { id: "" },
+      null,
+    ]);
+    const models = await provider.listModels!();
+    expect(models.map((m) => m.id)).toEqual([
+      "default",
+      "composer-2.5",
+      "grok-4.7",
+    ]);
+    expect(models[2]!.name).toBe("grok-4.7");
+    await provider.listModels!();
+    expect(sdkMock.Cursor.models.list).toHaveBeenCalledTimes(1);
+    expect(sdkMock.Cursor.models.list.mock.calls[0]![0]).toEqual({
+      apiKey: "test-key-123",
+    });
+  });
+
+  it("falls back to the built-in list when the plan refuses the model list", async () => {
+    sdkMock.Cursor.models.list.mockImplementationOnce(async () => {
+      throw Object.assign(new Error("[plan_required] upgrade to Pro"), {
+        status: 403,
+      });
+    });
+    const models = await provider.listModels!();
+    expect(models.map((m) => m.id)).toContain("default");
+    expect(models.map((m) => m.id)).not.toContain("auto");
+    expect(models.every((m) => m.supportsVision === false)).toBe(true);
+  });
+
+  it("keeps Cursor's own default entry when the account list has one", () => {
+    const models = toCursorModelInfos([
+      { id: "default", displayName: "Default" },
+      { id: "default", displayName: "Duplicate" },
+    ]);
+    expect(models).toHaveLength(1);
+    expect(models[0]!.name).toBe("Default");
+    expect(toCursorModelInfos([])).toEqual([]);
   });
 });

@@ -287,9 +287,21 @@ function resolveCursorAgentCmd(): string {
   }
   return platformExeName(CLI_COMMAND);
 }
-// Cursor's well-known model IDs. The SDK accepts an optional ModelSelection
-// (id + variant params); when omitted the agent picks the user's default.
-const DEFAULT_MODEL = "auto";
+// Cursor's model IDs. Local SDK agents refuse to start without an explicit
+// model ("Local SDK agents require an explicit `model`"), so the plugin always
+// sends one. "default" is Cursor's own name for the account's default model;
+// the older "auto" id that earlier sessions stored is mapped to it
+// (BOFF-25808, live check of 27 December 2026).
+const DEFAULT_MODEL = "default";
+const LEGACY_DEFAULT_MODEL_IDS = new Set(["auto", "default"]);
+const MODEL_LIST_TTL_MS = 60 * 60 * 1000;
+
+/** The model id to send to Cursor for a session's configured model. */
+export function resolveCursorModelId(model: string | undefined): string {
+  const trimmed = model?.trim();
+  if (!trimmed || LEGACY_DEFAULT_MODEL_IDS.has(trimmed)) return DEFAULT_MODEL;
+  return trimmed;
+}
 const API_PREFIX = `/api/ai-${PROVIDER_NAME}`;
 const SUPPORTED_MODES: ProviderMode[] = ["sdk", "cli"];
 // The Cursor CLI installer (checked 2026-12-24): https://cursor.com/install
@@ -311,44 +323,104 @@ const CLI_INSTALL_COMMAND_WINDOWS = [
 ];
 const CLI_DOCS_URL = "https://cursor.com/cli";
 
-// Conservative default model catalog. Cursor's actual list is account-scoped
-// and reachable via Cursor.models.list() at runtime; this static list is what
-// listModels() returns when the SDK is not yet authenticated.
+// Fallback model catalog. Cursor's real list is account-scoped and comes from
+// Cursor.models.list() at runtime; that call needs a paid Cursor plan (a free
+// key answers 403 plan_required), so this list is what listModels() returns
+// without a key, on a free plan or when the call fails. The ids were accepted
+// by a local SDK agent on 27 December 2026. Prices are billed by Cursor, not
+// per token, so they stay 0.
 const CURSOR_MODELS: AIModelInfo[] = [
   {
-    id: "auto",
-    name: "Cursor Auto",
+    id: "default",
+    name: "Cursor default model",
     provider: PROVIDER_NAME,
     contextWindow: 200_000,
     maxOutputTokens: 16_384,
-    supportsVision: true,
+    supportsVision: false,
     supportsStreaming: true,
     inputPricePerMToken: 0,
     outputPricePerMToken: 0,
   },
   {
-    id: "claude-sonnet-4",
-    name: "Claude Sonnet 4 (via Cursor)",
+    id: "composer-2.5",
+    name: "Composer 2.5",
     provider: PROVIDER_NAME,
     contextWindow: 200_000,
     maxOutputTokens: 16_384,
-    supportsVision: true,
+    supportsVision: false,
     supportsStreaming: true,
-    inputPricePerMToken: 3.0,
-    outputPricePerMToken: 15.0,
+    inputPricePerMToken: 0,
+    outputPricePerMToken: 0,
   },
   {
-    id: "gpt-5",
-    name: "GPT-5 (via Cursor)",
+    id: "claude-opus-5-5",
+    name: "Claude Opus 5.5 (via Cursor)",
     provider: PROVIDER_NAME,
     contextWindow: 200_000,
     maxOutputTokens: 16_384,
-    supportsVision: true,
+    supportsVision: false,
+    supportsStreaming: true,
+    inputPricePerMToken: 0,
+    outputPricePerMToken: 0,
+  },
+  {
+    id: "gpt-5.5",
+    name: "GPT-5.5 (via Cursor)",
+    provider: PROVIDER_NAME,
+    contextWindow: 200_000,
+    maxOutputTokens: 16_384,
+    supportsVision: false,
+    supportsStreaming: true,
+    inputPricePerMToken: 0,
+    outputPricePerMToken: 0,
+  },
+  {
+    id: "grok-4.7",
+    name: "Grok 4.7 (via Cursor)",
+    provider: PROVIDER_NAME,
+    contextWindow: 200_000,
+    maxOutputTokens: 16_384,
+    supportsVision: false,
     supportsStreaming: true,
     inputPricePerMToken: 0,
     outputPricePerMToken: 0,
   },
 ];
+
+interface CursorSdkModelItem {
+  id?: unknown;
+  displayName?: unknown;
+}
+
+/** Maps Cursor.models.list() items to the provider contract; skips malformed rows. */
+export function toCursorModelInfos(items: unknown[]): AIModelInfo[] {
+  const out: AIModelInfo[] = [];
+  const seen = new Set<string>();
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+    const { id, displayName } = item as CursorSdkModelItem;
+    if (typeof id !== "string" || !id.trim() || seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      id,
+      name:
+        typeof displayName === "string" && displayName.trim()
+          ? displayName
+          : id,
+      provider: PROVIDER_NAME,
+      contextWindow: 200_000,
+      maxOutputTokens: 16_384,
+      supportsVision: false,
+      supportsStreaming: true,
+      inputPricePerMToken: 0,
+      outputPricePerMToken: 0,
+    });
+  }
+  if (out.length > 0 && !seen.has(DEFAULT_MODEL)) {
+    out.unshift({ ...CURSOR_MODELS[0]! });
+  }
+  return out;
+}
 
 // ── SDK Adapter ─────────────────────────────────────────────────────────
 
@@ -430,6 +502,23 @@ class CursorSdkAdapter implements ProviderAdapter {
     return { sdk: this.sdk, apiKey };
   }
 
+  /**
+   * The account's models from Cursor.models.list(), or null when there is no
+   * key, the plan does not allow the call (403 plan_required on free plans)
+   * or the call fails. The caller falls back to the static list.
+   */
+  async listAccountModels(): Promise<AIModelInfo[] | null> {
+    try {
+      const { sdk, apiKey } = await this.getSdk();
+      if (!sdk.Cursor.models?.list) return null;
+      const items = await sdk.Cursor.models.list({ apiKey });
+      const models = toCursorModelInfos(Array.isArray(items) ? items : []);
+      return models.length > 0 ? models : null;
+    } catch {
+      return null;
+    }
+  }
+
   private extractText(message: unknown): string {
     // SDKAssistantMessage shape:
     //   { type: "assistant", message: { role: "assistant", content: [{ type: "text", text }, ...] } }
@@ -462,11 +551,11 @@ class CursorSdkAdapter implements ProviderAdapter {
   }> {
     const { sdk, apiKey } = await this.getSdk();
     const startTime = Date.now();
-    const model = config.model || DEFAULT_MODEL;
+    const model = resolveCursorModelId(config.model);
 
     const agentOptions: Record<string, unknown> = {
       apiKey,
-      ...(model && model !== "auto" ? { model: { id: model } } : {}),
+      model: { id: model },
       local: {
         cwd: config.workingDirectory || process.cwd(),
       },
@@ -529,11 +618,11 @@ class CursorSdkAdapter implements ProviderAdapter {
   }> {
     const { sdk, apiKey } = await this.getSdk();
     const startTime = Date.now();
-    const model = config.model || DEFAULT_MODEL;
+    const model = resolveCursorModelId(config.model);
 
     const agentOptions: Record<string, unknown> = {
       apiKey,
-      ...(model && model !== "auto" ? { model: { id: model } } : {}),
+      model: { id: model },
       local: {
         cwd: config.workingDirectory || process.cwd(),
       },
@@ -638,7 +727,12 @@ class CursorCliAdapter implements ProviderAdapter {
 
   private buildCliArgs(config: AISessionConfig, prompt: string): string[] {
     const args: string[] = [];
-    if (config.model) args.push("--model", config.model);
+    // "default" (and an empty model) lets cursor-agent use the account's
+    // default model; any other id, including the CLI's own "auto", is passed.
+    const cliModel = config.model?.trim();
+    if (cliModel && cliModel !== DEFAULT_MODEL) {
+      args.push("--model", cliModel);
+    }
     args.push(...permissionFlags(config.permissionMode));
     // cursor-agent uses `-p`/`--print` for non-interactive prompts.
     args.push("--print", prompt);
@@ -764,6 +858,8 @@ class CursorProvider implements AIAgentProvider {
   private activeMode: ProviderMode | null = null;
   private adapter: ProviderAdapter | null = null;
   private cachedApiKey: string | undefined;
+  private modelCache: { models: AIModelInfo[]; expiresAt: number } | null =
+    null;
 
   setHostServices(hs: HostServices): void {
     this.hostServices = hs;
@@ -794,6 +890,7 @@ class CursorProvider implements AIAgentProvider {
   dispose(): void {
     this.sessions.clear();
     this.cachedApiKey = undefined;
+    this.modelCache = null;
     this.adapter = null;
     this.activeMode = null;
     this.hostServices = null;
@@ -848,6 +945,7 @@ class CursorProvider implements AIAgentProvider {
     }
     this.activeMode = mode;
     this.adapter = null; // Force re-creation on next use
+    this.modelCache = null;
     this.log("info", `Mode explicitly set to: ${mode}`);
   }
 
@@ -1052,7 +1150,19 @@ class CursorProvider implements AIAgentProvider {
   // ── Extended Methods ─────────────────────────────────────────────────
 
   async listModels(): Promise<AIModelInfo[]> {
-    return [...CURSOR_MODELS];
+    if (this.modelCache && this.modelCache.expiresAt > Date.now()) {
+      return this.modelCache.models.map((m) => ({ ...m }));
+    }
+    let models: AIModelInfo[] | null = null;
+    if (this.getMode() === "sdk" && (await this.resolveAuth())) {
+      const adapter = this.getAdapter();
+      if (adapter instanceof CursorSdkAdapter) {
+        models = await adapter.listAccountModels();
+      }
+    }
+    if (!models) return CURSOR_MODELS.map((m) => ({ ...m }));
+    this.modelCache = { models, expiresAt: Date.now() + MODEL_LIST_TTL_MS };
+    return models.map((m) => ({ ...m }));
   }
 
   async cancelRequest(sessionId: string): Promise<void> {

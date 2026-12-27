@@ -90,6 +90,19 @@ describe.skipIf(process.platform === "win32")(
       await plugin.onServerStop?.(hs);
     });
 
+    it("leaves the model to cursor-agent when the session uses the default model", async () => {
+      const { plugin, hs, ai } = await start();
+      const session = await ai.createSession({
+        name: "cli-default",
+        agentType: "cursor",
+        model: "default",
+        workingDirectory: dir,
+      });
+      const reply = await ai.sendPrompt(session.id, "hello");
+      expect(reply.content).toBe("key=none model= force=no prompt=hello");
+      await plugin.onServerStop?.(hs);
+    });
+
     it("streams the CLI reply as one text chunk followed by done", async () => {
       const { plugin, hs, ai } = await start();
       const session = await ai.createSession({
