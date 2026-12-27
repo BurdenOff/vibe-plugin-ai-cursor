@@ -66,8 +66,9 @@ type AISessionStatus =
 type AILogType =
   "input" | "output" | "thinking" | "event" | "error" | "metadata";
 
-/** Per-session autonomy. Note: cursor-agent only honours `fullAuto` (→`--force`);
- *  `plan` and `acceptEdits` are propose-only at the CLI and behave identically. */
+/** Per-session autonomy. `plan` runs cursor-agent in its read-only plan mode
+ *  (`--mode plan`, no edits); `acceptEdits` is print mode, which may edit files
+ *  but needs approval for shell commands; `fullAuto` adds `--force`. */
 export type PermissionMode = "plan" | "acceptEdits" | "fullAuto";
 
 interface AISessionConfig {
@@ -84,20 +85,31 @@ interface AISessionConfig {
 }
 
 /**
- * Map permission mode to cursor-agent flags. `fullAuto` → `--force`; all others
- * → no flags (print mode proposes edits only). Defaults to acceptEdits. See the
- * design spec for cursor-agent's binary-autonomy limitation.
+ * Map permission mode to cursor-agent flags. Print mode (`--print`) has the
+ * write and shell tools, so `plan`, which promises no edits, must select the
+ * CLI's read-only plan mode explicitly. `fullAuto` → `--force` (commands run
+ * without approval). `acceptEdits` and anything unknown → no extra flag.
  */
 export function permissionFlags(mode: PermissionMode | undefined): string[] {
   switch (mode) {
     case "fullAuto":
       return ["--force"];
     case "plan":
+      return ["--mode", "plan"];
     case "acceptEdits":
     default:
       return [];
   }
 }
+
+/** The folder the user chose for the session, or undefined when none was chosen. */
+function chosenWorkingDirectory(config: AISessionConfig): string | undefined {
+  const dir = config.workingDirectory?.trim();
+  return dir ? dir : undefined;
+}
+
+const WORKSPACE_TRUST_HINT =
+  "Cursor only runs in a folder it trusts. Choose a working folder for this session, and VibeControls trusts that folder for you.";
 
 interface AISession {
   id: string;
@@ -823,13 +835,25 @@ class CursorCliAdapter implements ProviderAdapter {
     }
     args.push(...permissionFlags(config.permissionMode));
     // cursor-agent uses `-p`/`--print` for non-interactive prompts.
-    args.push("--print", prompt);
+    args.push("--print");
+    // `--trust` answers the workspace-trust question, which a headless run
+    // cannot answer: without it every prompt from the app ended with
+    // "Workspace Trust Required" (BOFF-25808). It is passed only when the
+    // user chose the session's working folder. Without a chosen folder the
+    // CLI would run in the agent's own directory, which nobody picked, so it
+    // is not trusted on the user's behalf; the CLI then decides itself.
+    if (chosenWorkingDirectory(config)) args.push("--trust");
+    // `--` ends the options, so a prompt that starts with dashes (the
+    // conversation context, "--- Context ... ---", from the second message
+    // on) is not read as an unknown option.
+    args.push("--", prompt);
     return args;
   }
 
   async sendPrompt(
     prompt: string,
     config: AISessionConfig,
+    signal?: AbortSignal,
   ): Promise<{
     content: string;
     model: string;
@@ -839,6 +863,7 @@ class CursorCliAdapter implements ProviderAdapter {
     metadata?: Record<string, unknown>;
   }> {
     const startTime = Date.now();
+    if (signal?.aborted) throw new Error("Request cancelled");
     const finalPrompt = config.systemPrompt
       ? `${config.systemPrompt}\n\n${prompt}`
       : prompt;
@@ -847,19 +872,38 @@ class CursorCliAdapter implements ProviderAdapter {
     const proc = Bun.spawn([resolveCursorAgentCmd(), ...args], {
       stdout: "pipe",
       stderr: "pipe",
-      cwd: config.workingDirectory || process.cwd(),
+      cwd: chosenWorkingDirectory(config) ?? process.cwd(),
       env: await this.buildEnv(),
       timeout: (config.providerConfig?.["timeoutMs"] as number) || 300_000,
     });
+    // A cancelled request, an ended session or a stopped plugin aborts the
+    // signal: stop the CLI then, so no cursor-agent process keeps running
+    // (and possibly editing) after nobody waits for it.
+    const onAbort = (): void => {
+      proc.kill();
+    };
+    signal?.addEventListener("abort", onAbort);
 
-    const stdout = await new Response(proc.stdout).text();
-    const stderr = await new Response(proc.stderr).text();
-    const exitCode = await proc.exited;
+    let stdout: string;
+    let stderr: string;
+    let exitCode: number;
+    try {
+      stdout = await new Response(proc.stdout).text();
+      stderr = await new Response(proc.stderr).text();
+      exitCode = await proc.exited;
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+    }
     const durationMs = Date.now() - startTime;
 
+    if (signal?.aborted) throw new Error("Request cancelled");
+
     if (exitCode !== 0 && !stdout) {
+      const hint = /workspace trust required/i.test(stderr)
+        ? ` ${WORKSPACE_TRUST_HINT}`
+        : "";
       throw new Error(
-        `${DISPLAY_NAME} CLI exited with code ${exitCode}: ${stderr}`,
+        `${DISPLAY_NAME} CLI exited with code ${exitCode}: ${stderr.trim()}${hint}`,
       );
     }
 
@@ -883,6 +927,7 @@ class CursorCliAdapter implements ProviderAdapter {
     prompt: string,
     config: AISessionConfig,
     onChunk: (chunk: AIStreamChunk) => void,
+    signal?: AbortSignal,
   ): Promise<{
     content: string;
     model: string;
@@ -892,7 +937,7 @@ class CursorCliAdapter implements ProviderAdapter {
     metadata?: Record<string, unknown>;
   }> {
     // CLI does not support true streaming; run full prompt then emit chunks
-    const result = await this.sendPrompt(prompt, config);
+    const result = await this.sendPrompt(prompt, config, signal);
     onChunk({ type: "text", content: result.content });
     onChunk({ type: "done", content: "" });
     return result;

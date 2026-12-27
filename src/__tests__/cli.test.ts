@@ -3,7 +3,14 @@
  * executable placed first on PATH so no real Cursor CLI or account is needed.
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HostServices } from "@vibecontrols/plugin-sdk";
@@ -11,17 +18,24 @@ import { createPlugin } from "../index.js";
 
 const FAKE = `#!/bin/sh
 if [ "$1" = "--version" ]; then echo "2026.12.23-fake"; exit 0; fi
-model=""; force=no; prompt=""
+model=""; force=no; prompt=""; trust=no; mode=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --model) model="$2"; shift 2 ;;
+    --mode) mode="$2"; shift 2 ;;
     --force) force=yes; shift ;;
-    --print) prompt="$2"; shift 2 ;;
+    --print) shift ;;
+    --trust) trust=yes; shift ;;
+    --) prompt="$2"; shift 2 ;;
+    -*) echo "error: unknown option '$1'" >&2; exit 1 ;;
     *) shift ;;
   esac
 done
+if [ "$trust" != "yes" ]; then echo "Workspace Trust Required" >&2; exit 1; fi
 if [ "$model" = "broken" ]; then echo "unknown model" >&2; exit 4; fi
+if [ "$model" = "slow" ]; then echo $$ > "$(pwd)/cli.pid"; exec sleep 30; fi
 case "$*$prompt" in *synth-key*) echo "key leaked to argv" >&2; exit 9 ;; esac
+if [ -n "$mode" ]; then printf 'mode=%s ' "$mode"; fi
 printf 'key=%s model=%s force=%s prompt=%s' "\${CURSOR_API_KEY:-none}" "$model" "$force" "$prompt"
 `;
 
@@ -100,6 +114,84 @@ describe.skipIf(process.platform === "win32")(
       });
       const reply = await ai.sendPrompt(session.id, "hello");
       expect(reply.content).toBe("key=none model= force=no prompt=hello");
+      await plugin.onServerStop?.(hs);
+    });
+
+    it("trusts the workspace and keeps a prompt that starts with dashes as the prompt", async () => {
+      const { plugin, hs, ai } = await start();
+      const session = await ai.createSession({
+        name: "cli-context",
+        agentType: "cursor",
+        workingDirectory: dir,
+      });
+      const reply = await ai.sendPrompt(
+        session.id,
+        "--- Context (conversation): --- what did I say?",
+      );
+      expect(reply.content).toBe(
+        "key=none model= force=no prompt=--- Context (conversation): --- what did I say?",
+      );
+      await plugin.onServerStop?.(hs);
+    });
+
+    it("does not trust a folder the user did not choose", async () => {
+      const { plugin, hs, ai } = await start();
+      const session = await ai.createSession({
+        name: "cli-no-folder",
+        agentType: "cursor",
+      });
+      const message = await ai.sendPrompt(session.id, "hello").then(
+        () => "",
+        (err: unknown) => (err instanceof Error ? err.message : String(err)),
+      );
+      expect(message).toContain("Workspace Trust Required");
+      expect(message).toContain("Choose a working folder for this session");
+      await plugin.onServerStop?.(hs);
+    });
+
+    it("runs plan sessions in the CLI's read-only plan mode", async () => {
+      const { plugin, hs, ai } = await start();
+      const session = await ai.createSession({
+        name: "cli-plan",
+        agentType: "cursor",
+        workingDirectory: dir,
+        permissionMode: "plan",
+      });
+      const reply = await ai.sendPrompt(session.id, "look only");
+      expect(reply.content).toBe(
+        "mode=plan key=none model= force=no prompt=look only",
+      );
+      await plugin.onServerStop?.(hs);
+    });
+
+    it("stops the CLI process when the request is cancelled", async () => {
+      const { plugin, hs, ai } = await start();
+      const work = mkdtempSync(join(tmpdir(), "vibe-cursor-cancel-"));
+      const session = await ai.createSession({
+        name: "cli-cancel",
+        agentType: "cursor",
+        model: "slow",
+        workingDirectory: work,
+      });
+      const pending = ai.sendPrompt(session.id, "take your time");
+      const pidFile = join(work, "cli.pid");
+      for (let i = 0; i < 100 && !existsSync(pidFile); i++) {
+        await Bun.sleep(20);
+      }
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      await ai.cancelRequest?.(session.id);
+      await expect(pending).rejects.toThrow("Request cancelled");
+      let alive = true;
+      for (let i = 0; i < 100 && alive; i++) {
+        try {
+          process.kill(pid, 0);
+          await Bun.sleep(20);
+        } catch {
+          alive = false;
+        }
+      }
+      expect(alive).toBe(false);
+      rmSync(work, { recursive: true, force: true });
       await plugin.onServerStop?.(hs);
     });
 
