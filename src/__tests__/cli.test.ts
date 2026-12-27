@@ -11,15 +11,19 @@ import { createPlugin } from "../index.js";
 
 const FAKE = `#!/bin/sh
 if [ "$1" = "--version" ]; then echo "2026.12.23-fake"; exit 0; fi
-model=""; force=no; prompt=""
+model=""; force=no; prompt=""; trust=no
 while [ $# -gt 0 ]; do
   case "$1" in
     --model) model="$2"; shift 2 ;;
     --force) force=yes; shift ;;
-    --print) prompt="$2"; shift 2 ;;
+    --print) shift ;;
+    --trust) trust=yes; shift ;;
+    --) prompt="$2"; shift 2 ;;
+    -*) echo "error: unknown option '$1'" >&2; exit 1 ;;
     *) shift ;;
   esac
 done
+if [ "$trust" != "yes" ]; then echo "Workspace Trust Required" >&2; exit 1; fi
 if [ "$model" = "broken" ]; then echo "unknown model" >&2; exit 4; fi
 case "$*$prompt" in *synth-key*) echo "key leaked to argv" >&2; exit 9 ;; esac
 printf 'key=%s model=%s force=%s prompt=%s' "\${CURSOR_API_KEY:-none}" "$model" "$force" "$prompt"
@@ -100,6 +104,23 @@ describe.skipIf(process.platform === "win32")(
       });
       const reply = await ai.sendPrompt(session.id, "hello");
       expect(reply.content).toBe("key=none model= force=no prompt=hello");
+      await plugin.onServerStop?.(hs);
+    });
+
+    it("trusts the workspace and keeps a prompt that starts with dashes as the prompt", async () => {
+      const { plugin, hs, ai } = await start();
+      const session = await ai.createSession({
+        name: "cli-context",
+        agentType: "cursor",
+        workingDirectory: dir,
+      });
+      const reply = await ai.sendPrompt(
+        session.id,
+        "--- Context (conversation): --- what did I say?",
+      );
+      expect(reply.content).toBe(
+        "key=none model= force=no prompt=--- Context (conversation): --- what did I say?",
+      );
       await plugin.onServerStop?.(hs);
     });
 

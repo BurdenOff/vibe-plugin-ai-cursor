@@ -823,7 +823,15 @@ class CursorCliAdapter implements ProviderAdapter {
     }
     args.push(...permissionFlags(config.permissionMode));
     // cursor-agent uses `-p`/`--print` for non-interactive prompts.
-    args.push("--print", prompt);
+    // `--trust` answers the workspace-trust question, which a headless run
+    // cannot answer: without it every prompt from the app ended with
+    // "Workspace Trust Required" (BOFF-25808). The working directory is the
+    // one the user gave the session on their own agent, and the autonomy
+    // level above still decides what the CLI may do there.
+    // `--` ends the options, so a prompt that starts with dashes (the
+    // conversation context, "--- Context ... ---", from the second message
+    // on) is not read as an unknown option.
+    args.push("--print", "--trust", "--", prompt);
     return args;
   }
 
