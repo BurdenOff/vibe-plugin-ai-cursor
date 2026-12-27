@@ -69,8 +69,16 @@ mock.module("@cursor/sdk", () => {
   return { Agent, Cursor };
 });
 
-const { createPlugin, resolveCursorModelId, toCursorModelInfos } =
-  await import("../index.js");
+const {
+  createPlugin,
+  cursorRunError,
+  cursorStreamFailure,
+  cursorWaitFailure,
+  freePlanCursorModels,
+  isCursorPlanRequired,
+  resolveCursorModelId,
+  toCursorModelInfos,
+} = await import("../index.js");
 const sdkMock = (await import("@cursor/sdk")) as unknown as {
   Agent: { create: ReturnType<typeof mock> };
   Cursor: { models: { list: ReturnType<typeof mock> } };
@@ -528,16 +536,37 @@ describe("Cursor model selection", () => {
     });
   });
 
-  it("falls back to the built-in list when the plan refuses the model list", async () => {
+  it("offers only the default model when the plan refuses the model list", async () => {
     sdkMock.Cursor.models.list.mockImplementationOnce(async () => {
       throw Object.assign(new Error("[plan_required] upgrade to Pro"), {
         status: 403,
+        code: "plan_required",
       });
     });
     const models = await provider.listModels!();
+    expect(models.map((m) => m.id)).toEqual(["default"]);
+    expect(models[0]!.name).toContain("free plan");
+  });
+
+  it("falls back to the built-in list when the model list call fails otherwise", async () => {
+    sdkMock.Cursor.models.list.mockImplementationOnce(async () => {
+      throw Object.assign(new Error("socket hang up"), { status: 503 });
+    });
+    const models = await provider.listModels!();
     expect(models.map((m) => m.id)).toContain("default");
+    expect(models.map((m) => m.id)).toContain("composer-2.5");
     expect(models.map((m) => m.id)).not.toContain("auto");
     expect(models.every((m) => m.supportsVision === false)).toBe(true);
+  });
+
+  it("recognises plan refusals by code or message", () => {
+    expect(isCursorPlanRequired({ code: "plan_required" })).toBe(true);
+    expect(
+      isCursorPlanRequired(new Error("[plan_required] Please upgrade")),
+    ).toBe(true);
+    expect(isCursorPlanRequired(new Error("timeout"))).toBe(false);
+    expect(isCursorPlanRequired(null)).toBe(false);
+    expect(freePlanCursorModels().map((m) => m.id)).toEqual(["default"]);
   });
 
   it("keeps Cursor's own default entry when the account list has one", () => {
@@ -548,5 +577,124 @@ describe("Cursor model selection", () => {
     expect(models).toHaveLength(1);
     expect(models[0]!.name).toBe("Default");
     expect(toCursorModelInfos([])).toEqual([]);
+  });
+});
+
+// ── Refused runs (BOFF-25808 live check, 27 December 2026) ────────────
+//
+// Cursor reports a refused run (for example a model the free plan does not
+// include) as a streamed status event and a `wait()` result, not as a thrown
+// error. The plugin must surface it instead of answering with empty text.
+
+const PLAN_MESSAGE =
+  "Model unavailable on Free Free includes Grok 4.7, Grok 4.6, and Auto with fixed settings. Switch to an included model to continue.";
+
+function refusingAgent(): unknown {
+  const run = {
+    id: "refused-run",
+    agentId: "mock-agent",
+    async *stream(): AsyncGenerator<unknown> {
+      yield { type: "status", status: "RUNNING" };
+      yield { type: "status", status: "ERROR", message: PLAN_MESSAGE };
+    },
+    async wait(): Promise<unknown> {
+      return {
+        status: "error",
+        error: { message: PLAN_MESSAGE, code: "RATE_LIMITED_CHANGEABLE" },
+      };
+    },
+    async cancel(): Promise<void> {
+      /* noop */
+    },
+  };
+  return {
+    agentId: "mock-agent",
+    send: async () => run,
+    close: () => {
+      /* noop */
+    },
+  };
+}
+
+describe("Cursor refused runs", () => {
+  beforeEach(() => {
+    process.env["CURSOR_API_KEY"] = "test-key-123";
+    provider.setMode!("sdk");
+  });
+
+  const newSession = () =>
+    provider.createSession({
+      name: "refused",
+      agentType: "cursor",
+      model: "composer-2.5",
+      providerConfig: { sessionId: `refused-${Date.now()}-${Math.random()}` },
+    });
+
+  it("sendPrompt throws a clear error instead of an empty answer", async () => {
+    sdkMock.Agent.create.mockImplementationOnce(async () => refusingAgent());
+    const session = await newSession();
+    const attempt = provider.sendPrompt(session.id, "hi");
+    await expect(attempt).rejects.toThrow(
+      'Cursor could not answer with model "composer-2.5"',
+    );
+    await expect(attempt).rejects.toThrow("Pick a model your Cursor plan");
+    expect(await provider.getSessionStatus(session.id)).toBe("error");
+  });
+
+  it("streamPrompt emits an error chunk and no done chunk", async () => {
+    sdkMock.Agent.create.mockImplementationOnce(async () => refusingAgent());
+    const session = await newSession();
+    const chunks: Array<{ type: string; content: string }> = [];
+    await expect(
+      provider.streamPrompt!(session.id, "hi", undefined, (c) => {
+        chunks.push(c);
+      }),
+    ).rejects.toThrow("Model unavailable on Free");
+    expect(chunks.some((c) => c.type === "error")).toBe(true);
+    expect(chunks.some((c) => c.type === "done")).toBe(false);
+  });
+
+  it("still answers normally when the run finishes", async () => {
+    const session = await newSession();
+    const reply = await provider.sendPrompt(session.id, "hi");
+    expect(reply.content).toBe("Hello from Cursor");
+  });
+
+  it("reads failures from stream events and wait results", () => {
+    expect(cursorStreamFailure({ type: "status", status: "RUNNING" })).toBe(
+      null,
+    );
+    expect(cursorStreamFailure({ type: "assistant", message: {} })).toBe(null);
+    expect(cursorStreamFailure(null)).toBe(null);
+    expect(
+      cursorStreamFailure({ type: "status", status: "ERROR", message: " x " }),
+    ).toEqual({ message: "x" });
+    expect(cursorStreamFailure({ type: "status", status: "failed" })).toEqual({
+      message: "Cursor ended the run with an error.",
+    });
+    expect(cursorWaitFailure({ status: "finished" })).toBe(null);
+    expect(cursorWaitFailure(undefined)).toBe(null);
+    expect(cursorWaitFailure({ status: "error" })).toEqual({
+      message: "Cursor ended the run with an error.",
+    });
+    expect(
+      cursorWaitFailure({
+        status: "error",
+        error: { message: "m", code: "C" },
+      }),
+    ).toEqual({ message: "m", code: "C" });
+  });
+
+  it("adds the plan hint only for plan refusals", () => {
+    const other = cursorRunError("gpt-5.5", { message: "network reset" });
+    expect(other.message).toBe(
+      'Cursor could not answer with model "gpt-5.5": network reset',
+    );
+    const byCode = cursorRunError("gpt-5.5", {
+      message: "refused",
+      code: "RATE_LIMITED_CHANGEABLE",
+    }) as Error & { code?: string };
+    expect(byCode.message).toContain('for example "default"');
+    expect(byCode.code).toBe("RATE_LIMITED_CHANGEABLE");
   });
 });
