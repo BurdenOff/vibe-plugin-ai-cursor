@@ -1027,6 +1027,11 @@ class CursorProvider implements AIAgentProvider {
 
   /** Drops every per-profile reference so a stopped profile keeps nothing in memory. */
   dispose(): void {
+    // A stopped or reloaded plugin ends every running request, so no
+    // cursor-agent process outlives it.
+    for (const session of this.sessions.values()) {
+      session.abortController?.abort();
+    }
     this.sessions.clear();
     this.cachedApiKey = undefined;
     this.modelCache = null;
@@ -1214,7 +1219,9 @@ class CursorProvider implements AIAgentProvider {
 
       throw err;
     } finally {
-      session.abortController = null;
+      // Only this request's controller: a newer request keeps its own.
+      if (session.abortController === abortController)
+        session.abortController = null;
     }
   }
 
@@ -1282,7 +1289,9 @@ class CursorProvider implements AIAgentProvider {
 
       throw err;
     } finally {
-      session.abortController = null;
+      // Only this request's controller: a newer request keeps its own.
+      if (session.abortController === abortController)
+        session.abortController = null;
     }
   }
 

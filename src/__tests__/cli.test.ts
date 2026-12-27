@@ -219,6 +219,36 @@ describe.skipIf(process.platform === "win32")(
       await plugin.onServerStop?.(hs);
     });
 
+    it("stops the CLI process when the plugin stops (BOFF-36239)", async () => {
+      const { plugin, hs, ai } = await start();
+      const work = mkdtempSync(join(tmpdir(), "vibe-cursor-stop-"));
+      const session = await ai.createSession({
+        name: "cli-stop",
+        agentType: "cursor",
+        model: "slow",
+        workingDirectory: work,
+      });
+      const pending = ai.sendPrompt(session.id, "take your time");
+      const pidFile = join(work, "cli.pid");
+      for (let i = 0; i < 100 && !existsSync(pidFile); i++) {
+        await Bun.sleep(20);
+      }
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      await plugin.onServerStop?.(hs);
+      await expect(pending).rejects.toThrow("Request cancelled");
+      let alive = true;
+      for (let i = 0; i < 100 && alive; i++) {
+        try {
+          process.kill(pid, 0);
+          await Bun.sleep(20);
+        } catch {
+          alive = false;
+        }
+      }
+      expect(alive).toBe(false);
+      rmSync(work, { recursive: true, force: true });
+    });
+
     it("streams the CLI reply as one text chunk followed by done", async () => {
       const { plugin, hs, ai } = await start();
       const session = await ai.createSession({
