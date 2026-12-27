@@ -33,7 +33,7 @@ This package is a **provider** registered against the `@vibecontrols/vibe-plugin
 
 Each agent profile keeps its own key, sessions and settings. In CLI mode the profile's key is passed to the CLI in its environment (`CURSOR_API_KEY`), never on the command line. Full-auto sessions add `--force`.
 
-A session without a chosen model uses Cursor's `default` model (the account's default); the older `auto` id is treated the same way. On a paid Cursor plan the model picker lists the account's own models (cached for an hour); on a free plan, where Cursor refuses the model list, it shows a short built-in list.
+A session without a chosen model uses Cursor's `default` model (the account's default); the older `auto` id is treated the same way. On a paid Cursor plan the model picker lists the account's own models (cached for an hour); on a free plan, where Cursor refuses the model list and runs only its default model from a local agent, the picker offers just `default`. Without a key, or when the list call fails for another reason, it shows a short built-in list. When Cursor refuses a run (for example a model the plan does not include), the prompt fails with Cursor's reason and what to pick instead, rather than an empty answer.
 
 Docs: Cursor CLI <https://cursor.com/cli>, TypeScript SDK <https://cursor.com/docs/api/sdk/typescript>.
 

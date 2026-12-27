@@ -302,6 +302,63 @@ export function resolveCursorModelId(model: string | undefined): string {
   if (!trimmed || LEGACY_DEFAULT_MODEL_IDS.has(trimmed)) return DEFAULT_MODEL;
   return trimmed;
 }
+
+// A Cursor run can fail after it starts: the SDK then streams a
+// `{ type: "status", status: "ERROR", message }` event and `run.wait()`
+// resolves with `{ status: "error", error: { message, code } }` instead of
+// throwing. Without these checks a refused run (for example a model the
+// account's plan does not include) looked like an empty answer
+// (BOFF-25808, live check of 27 December 2026).
+interface CursorRunFailure {
+  message: string;
+  code?: string;
+}
+
+/** The failure carried by a streamed SDK status event, or null. */
+export function cursorStreamFailure(message: unknown): CursorRunFailure | null {
+  if (!message || typeof message !== "object") return null;
+  const m = message as { type?: unknown; status?: unknown; message?: unknown };
+  if (m.type !== "status") return null;
+  const status = typeof m.status === "string" ? m.status.toUpperCase() : "";
+  if (status !== "ERROR" && status !== "FAILED") return null;
+  const text = typeof m.message === "string" ? m.message.trim() : "";
+  return { message: text || "Cursor ended the run with an error." };
+}
+
+/** The failure carried by a `run.wait()` result, or null when it finished. */
+export function cursorWaitFailure(result: unknown): CursorRunFailure | null {
+  if (!result || typeof result !== "object") return null;
+  const r = result as { status?: unknown; error?: unknown };
+  const status = typeof r.status === "string" ? r.status.toLowerCase() : "";
+  if (status !== "error" && status !== "failed") return null;
+  const err = (r.error ?? {}) as { message?: unknown; code?: unknown };
+  const text = typeof err.message === "string" ? err.message.trim() : "";
+  return {
+    message: text || "Cursor ended the run with an error.",
+    ...(typeof err.code === "string" ? { code: err.code } : {}),
+  };
+}
+
+const PLAN_REFUSAL_PATTERN = /unavailable on|plan|upgrade|included model/i;
+
+/** A user-facing error that names the model and says what to do next. */
+export function cursorRunError(
+  model: string,
+  failure: CursorRunFailure,
+): Error {
+  const planRefusal =
+    failure.code === "RATE_LIMITED_CHANGEABLE" ||
+    PLAN_REFUSAL_PATTERN.test(failure.message);
+  const hint = planRefusal
+    ? ` Pick a model your Cursor plan includes (for example "${DEFAULT_MODEL}") in the session's model picker, or upgrade the Cursor plan.`
+    : "";
+  const error = new Error(
+    `Cursor could not answer with model "${model}": ${failure.message}${hint}`,
+  );
+  if (failure.code) (error as Error & { code?: string }).code = failure.code;
+  return error;
+}
+
 const API_PREFIX = `/api/ai-${PROVIDER_NAME}`;
 const SUPPORTED_MODES: ProviderMode[] = ["sdk", "cli"];
 // The Cursor CLI installer (checked 2026-12-24): https://cursor.com/install
@@ -325,10 +382,12 @@ const CLI_DOCS_URL = "https://cursor.com/cli";
 
 // Fallback model catalog. Cursor's real list is account-scoped and comes from
 // Cursor.models.list() at runtime; that call needs a paid Cursor plan (a free
-// key answers 403 plan_required), so this list is what listModels() returns
-// without a key, on a free plan or when the call fails. The ids were accepted
-// by a local SDK agent on 27 December 2026. Prices are billed by Cursor, not
-// per token, so they stay 0.
+// key answers 403 plan_required, and then only "default" is offered, see
+// freePlanCursorModels). This list is what listModels() returns without a key
+// or when the list call fails for another reason. Named models need a paid
+// plan: a free plan's local agent refuses them ("Model unavailable on Free",
+// checked 27 December 2026). Prices are billed by Cursor, not per token, so
+// they stay 0.
 const CURSOR_MODELS: AIModelInfo[] = [
   {
     id: "default",
@@ -386,6 +445,22 @@ const CURSOR_MODELS: AIModelInfo[] = [
     outputPricePerMToken: 0,
   },
 ];
+
+/** True when Cursor refused a call because the account is on the free plan. */
+export function isCursorPlanRequired(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { code?: unknown; message?: unknown };
+  if (e.code === "plan_required") return true;
+  return typeof e.message === "string" && e.message.includes("[plan_required]");
+}
+
+/** The models a free Cursor plan can run from a local SDK agent. */
+export function freePlanCursorModels(): AIModelInfo[] {
+  return CURSOR_MODELS.filter((m) => m.id === DEFAULT_MODEL).map((m) => ({
+    ...m,
+    name: "Cursor default model (free plan)",
+  }));
+}
 
 interface CursorSdkModelItem {
   id?: unknown;
@@ -503,9 +578,11 @@ class CursorSdkAdapter implements ProviderAdapter {
   }
 
   /**
-   * The account's models from Cursor.models.list(), or null when there is no
-   * key, the plan does not allow the call (403 plan_required on free plans)
-   * or the call fails. The caller falls back to the static list.
+   * The account's models from Cursor.models.list(). On a free plan the call
+   * answers 403 plan_required, and a free plan's local agents refuse every
+   * named model ("Model unavailable on Free"), so only Cursor's default model
+   * is offered. Returns null when there is no key or the call fails for
+   * another reason; the caller then falls back to the static list.
    */
   async listAccountModels(): Promise<AIModelInfo[] | null> {
     try {
@@ -514,8 +591,8 @@ class CursorSdkAdapter implements ProviderAdapter {
       const items = await sdk.Cursor.models.list({ apiKey });
       const models = toCursorModelInfos(Array.isArray(items) ? items : []);
       return models.length > 0 ? models : null;
-    } catch {
-      return null;
+    } catch (err) {
+      return isCursorPlanRequired(err) ? freePlanCursorModels() : null;
     }
   }
 
@@ -569,6 +646,7 @@ class CursorSdkAdapter implements ProviderAdapter {
     signal?.addEventListener("abort", onAbort);
 
     let content = "";
+    let failure: CursorRunFailure | null = null;
     try {
       const fullPrompt = config.systemPrompt
         ? `${config.systemPrompt}\n\n${prompt}`
@@ -579,13 +657,18 @@ class CursorSdkAdapter implements ProviderAdapter {
           await run.cancel().catch(() => {});
           break;
         }
+        failure ??= cursorStreamFailure(message);
         content += this.extractText(message);
       }
-      await run.wait().catch(() => {});
+      if (!cancelled) {
+        failure ??= cursorWaitFailure(await run.wait().catch(() => null));
+      }
     } finally {
       signal?.removeEventListener("abort", onAbort);
       agent.close();
     }
+
+    if (failure) throw cursorRunError(model, failure);
 
     const durationMs = Date.now() - startTime;
     // Cursor SDK does not surface raw token counts at run-result level today;
@@ -642,18 +725,23 @@ class CursorSdkAdapter implements ProviderAdapter {
         : prompt;
       const run = await agent.send(fullPrompt);
       try {
+        let failure: CursorRunFailure | null = null;
         for await (const message of run.stream()) {
           if (cancelled) {
             await run.cancel().catch(() => {});
             break;
           }
+          failure ??= cursorStreamFailure(message);
           const text = this.extractText(message);
           if (text) {
             content += text;
             onChunk({ type: "text", content: text });
           }
         }
-        await run.wait().catch(() => {});
+        if (!cancelled) {
+          failure ??= cursorWaitFailure(await run.wait().catch(() => null));
+        }
+        if (failure) throw cursorRunError(model, failure);
       } catch (err) {
         onChunk({
           type: "error",
