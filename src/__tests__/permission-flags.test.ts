@@ -7,8 +7,8 @@ describe("cursor permissionFlags", () => {
     expect(permissionFlags("fullAuto")).toEqual(["--force"]);
   });
 
-  it("plan → no flag (print mode proposes edits only)", () => {
-    expect(permissionFlags("plan")).toEqual([]);
+  it("plan → read-only plan mode (print mode alone may edit)", () => {
+    expect(permissionFlags("plan")).toEqual(["--mode", "plan"]);
   });
 
   it("acceptEdits → no flag", () => {
