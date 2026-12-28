@@ -10,7 +10,7 @@
  * binary is found, error if neither is available.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { Elysia } from "elysia";
@@ -110,6 +110,71 @@ function chosenWorkingDirectory(config: AISessionConfig): string | undefined {
 
 const WORKSPACE_TRUST_HINT =
   "Cursor only runs in a folder it trusts. Choose a working folder for this session, and VibeControls trusts that folder for you.";
+
+/** What to do when Cursor refused the API key (BOFF-36491). */
+export const INVALID_KEY_STEP =
+  "Create an API key at https://cursor.com/dashboard (Integrations > User API Keys), give it to the agent as CURSOR_API_KEY, and send the message again.";
+
+/** What to do when cursor-agent has no sign-in at all. */
+export const SIGN_IN_STEP =
+  "Give the agent CURSOR_API_KEY (create one at https://cursor.com/dashboard), or run `cursor-agent login` once on the agent's machine, then send the message again.";
+
+/** Colour codes and other terminal escapes. */
+const ANSI_PATTERN = new RegExp(
+  `${String.fromCharCode(27)}(?:\\[[0-9;?]*[ -/]*[@-~]|[0-_])`,
+  "g",
+);
+
+/** The text without terminal colour codes, so it reads cleanly in the app. */
+export function stripAnsi(text: string): string {
+  return text.replace(ANSI_PATTERN, "");
+}
+
+/** A stack frame or a lone bracket: no help to the user, and it shows paths. */
+const NOISE_LINE = /^\s*at\s|file:\/\/|node:internal|^\s*[{}[\](),]*\s*$/;
+
+/** A user's home folder in a path, on Linux, macOS and Windows. */
+const HOME_PATH = /(?:\/home\/|\/Users\/|[A-Za-z]:\\Users\\)[^/\\\s'"`]+/g;
+
+/**
+ * The error text for a failed cursor-agent run (BOFF-36491). cursor-agent
+ * prints a refused key as a yellow warning that names variables of another
+ * product ("GROK_BUILD_API_KEY or CURSOR_API_KEY"); the chat showed it with
+ * raw escape codes and no next step. Now a refused key is one sentence with
+ * the next step, and every other failure keeps the CLI's last lines without
+ * colour codes, stack frames or home folders.
+ */
+export function cursorCliFailureMessage(result: {
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+}): string {
+  const output = stripAnsi(`${result.stderr}\n${result.stdout}`);
+  if (
+    /API key (is )?invalid|invalid API key|Unauthori[sz]ed|(?<![\w.:/-])401(?![\w.:/-])/i.test(
+      output,
+    )
+  ) {
+    return `${DISPLAY_NAME} refused the API key.\nNext step: ${INVALID_KEY_STEP}`;
+  }
+  if (
+    /not (logged|signed) in|authentication required|please (run|use) .*login|No API key/i.test(
+      output,
+    )
+  ) {
+    return `${DISPLAY_NAME} CLI is not signed in.\nNext step: ${SIGN_IN_STEP}`;
+  }
+  const tail = output
+    .split("\n")
+    .filter((line) => line.trim() && !NOISE_LINE.test(line))
+    .map((line) => line.replace(HOME_PATH, "~").trim())
+    .slice(-6)
+    .join("\n");
+  const hint = /workspace trust required/i.test(output)
+    ? ` ${WORKSPACE_TRUST_HINT}`
+    : "";
+  return `${DISPLAY_NAME} CLI exited with code ${result.exitCode}${tail ? `: ${tail}` : "."}${hint}`;
+}
 
 interface AISession {
   id: string;
@@ -905,12 +970,7 @@ class CursorCliAdapter implements ProviderAdapter {
     if (signal?.aborted) throw new Error("Request cancelled");
 
     if (exitCode !== 0 && !stdout) {
-      const hint = /workspace trust required/i.test(stderr)
-        ? ` ${WORKSPACE_TRUST_HINT}`
-        : "";
-      throw new Error(
-        `${DISPLAY_NAME} CLI exited with code ${exitCode}: ${stderr.trim()}${hint}`,
-      );
+      throw new Error(cursorCliFailureMessage({ exitCode, stdout, stderr }));
     }
 
     const content = stdout.trim() || stderr.trim();
@@ -950,27 +1010,27 @@ class CursorCliAdapter implements ProviderAdapter {
   }
 
   async healthCheck(): Promise<{ ok: boolean; message?: string }> {
-    try {
-      const proc = Bun.spawnSync([resolveCursorAgentCmd(), "--version"], {
-        timeout: 5000,
-        stdout: "pipe",
-        stderr: "ignore",
-      });
-      if (proc.exitCode === 0) {
+    const check = await checkCliVersion();
+    switch (check.state) {
+      case "ok":
+        return { ok: true, message: `${DISPLAY_NAME} CLI ${check.version}` };
+      case "missing":
         return {
-          ok: true,
-          message: `${DISPLAY_NAME} CLI ${proc.stdout.toString().trim()}`,
+          ok: false,
+          message: `${DISPLAY_NAME} CLI not installed or not in PATH`,
         };
-      }
-      return {
-        ok: false,
-        message: `${DISPLAY_NAME} CLI not available (exit code ${proc.exitCode})`,
-      };
-    } catch {
-      return {
-        ok: false,
-        message: `${DISPLAY_NAME} CLI not installed or not in PATH`,
-      };
+      case "timeout":
+        // Installed, but too slow to answer on a busy machine: that is no
+        // reason to call it "not installed" (BOFF-36504). The status tracker
+        // of vibe-plugin-ai keeps the last known state for this error.
+        throw new StatusCheckTimeoutError(
+          `${DISPLAY_NAME} CLI is installed but did not answer \`${CLI_COMMAND} --version\` in time; the agent's machine is busy. Checking again.`,
+        );
+      case "failed":
+        return {
+          ok: false,
+          message: `${DISPLAY_NAME} CLI not available (exit code ${check.exitCode})`,
+        };
     }
   }
 }
@@ -1550,24 +1610,130 @@ class CursorProvider implements AIAgentProvider {
 
 // ── Plugin Export ────────────────────────────────────────────────────────
 
-function getCliVersion(): string | null {
-  try {
-    const proc = Bun.spawnSync([resolveCursorAgentCmd(), "--version"], {
-      timeout: 5000,
-      stdout: "pipe",
-      stderr: "ignore",
-    });
-    if (proc.exitCode === 0) return proc.stdout.toString().trim();
-  } catch {
-    // Binary not found.
+/**
+ * Error of a status check that ran out of time. vibe-plugin-ai's status
+ * tracker keeps the provider's last known state for it, or shows it as
+ * "checking", instead of "not installed" (BOFF-36504).
+ */
+export class StatusCheckTimeoutError extends Error {
+  readonly code = "STATUS_CHECK_TIMEOUT";
+  constructor(message: string) {
+    super(message);
+    this.name = "StatusCheckTimeoutError";
   }
-  return null;
+}
+
+/** First and second time limit of `cursor-agent --version`. */
+export const VERSION_TIMEOUTS_MS = [8_000, 30_000] as const;
+
+export type CliVersionCheck =
+  | { state: "ok"; version: string }
+  | { state: "missing" }
+  | { state: "timeout" }
+  | { state: "failed"; exitCode: number | null };
+
+/** The last version a binary answered, by path and modification time. */
+const lastGoodVersion = new Map<string, { mtimeMs: number; version: string }>();
+
+/** Forget remembered versions (after an install, and in tests). */
+export function clearCliVersionCache(): void {
+  lastGoodVersion.clear();
+}
+
+function binaryPath(): string | null {
+  const cmd = resolveCursorAgentCmd();
+  if (existsSync(cmd)) return cmd;
+  const found =
+    typeof Bun !== "undefined" && typeof Bun.which === "function"
+      ? Bun.which(cmd, { PATH: process.env.PATH })
+      : null;
+  return found && existsSync(found) ? found : null;
+}
+
+async function runVersion(
+  bin: string,
+  timeoutMs: number,
+): Promise<{ exitCode: number | null; stdout: string; timedOut: boolean }> {
+  const proc = Bun.spawn([bin, "--version"], {
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "ignore",
+  });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    proc.kill("SIGKILL");
+  }, timeoutMs);
+  const output = new Response(proc.stdout).text();
+  const exitCode = await proc.exited;
+  clearTimeout(timer);
+  if (timedOut && exitCode !== 0) {
+    // A child of a shell wrapper can keep the pipe open after the kill;
+    // nobody waits for its output.
+    void output.catch(() => undefined);
+    return { exitCode, stdout: "", timedOut: true };
+  }
+  // A clean exit closes the pipe at once, unless a grandchild still holds it.
+  const stdout = await Promise.race([output, Bun.sleep(1_000).then(() => "")]);
+  return { exitCode, stdout, timedOut: false };
+}
+
+/**
+ * `cursor-agent --version` without blocking the agent's event loop. It used
+ * to run with `Bun.spawnSync` and a 5 s limit, which held the whole agent for
+ * up to 5 s and reported a CLI that answers in 7 s on a busy machine as "not
+ * installed" (BOFF-36504). Now it runs asynchronously, a timeout is tried
+ * once more with a longer limit, and a binary that answered before and has
+ * not changed keeps its version when a later check only runs out of time.
+ */
+export async function checkCliVersion(
+  timeoutsMs: readonly number[] = VERSION_TIMEOUTS_MS,
+): Promise<CliVersionCheck> {
+  const bin = binaryPath();
+  if (!bin) return { state: "missing" };
+  let mtimeMs = 0;
+  try {
+    mtimeMs = statSync(bin).mtimeMs;
+  } catch {
+    return { state: "missing" };
+  }
+  let last: { exitCode: number | null; stdout: string; timedOut: boolean } = {
+    exitCode: null,
+    stdout: "",
+    timedOut: true,
+  };
+  for (const timeoutMs of timeoutsMs) {
+    try {
+      last = await runVersion(bin, timeoutMs);
+    } catch {
+      return { state: "missing" };
+    }
+    if (!last.timedOut) break;
+  }
+  if (last.exitCode === 0) {
+    const version = last.stdout.trim() || "installed";
+    lastGoodVersion.set(bin, { mtimeMs, version });
+    return { state: "ok", version };
+  }
+  if (last.timedOut) {
+    const known = lastGoodVersion.get(bin);
+    if (known && known.mtimeMs === mtimeMs) {
+      return { state: "ok", version: known.version };
+    }
+    return { state: "timeout" };
+  }
+  return { state: "failed", exitCode: last.exitCode };
+}
+
+async function getCliVersion(): Promise<string | null> {
+  const check = await checkCliVersion();
+  return check.state === "ok" ? check.version : null;
 }
 
 function createPrereqsRoutes() {
   return new Elysia({ prefix: "/prereqs" })
-    .get("/status", () => {
-      const version = getCliVersion();
+    .get("/status", async () => {
+      const version = await getCliVersion();
       return {
         satisfied: Boolean(version),
         missing: version
@@ -1582,8 +1748,8 @@ function createPrereqsRoutes() {
             ],
       };
     })
-    .post("/install", () => {
-      if (getCliVersion()) {
+    .post("/install", async () => {
+      if (await getCliVersion()) {
         return {
           ok: true,
           installed: [CLI_COMMAND],
@@ -1601,7 +1767,8 @@ function createPrereqsRoutes() {
         stdout: "pipe",
         stderr: "pipe",
       });
-      if (proc.exitCode === 0 && getCliVersion()) {
+      clearCliVersionCache();
+      if (proc.exitCode === 0 && (await getCliVersion())) {
         return {
           ok: true,
           installed: [CLI_COMMAND],
