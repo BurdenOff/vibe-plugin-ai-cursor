@@ -1691,7 +1691,7 @@ export async function checkCliVersion(
 ): Promise<CliVersionCheck> {
   const bin = binaryPath();
   if (!bin) return { state: "missing" };
-  let mtimeMs = 0;
+  let mtimeMs: number;
   try {
     mtimeMs = statSync(bin).mtimeMs;
   } catch {
