@@ -112,6 +112,18 @@ describe.skipIf(process.platform === "win32")(
       );
     });
 
+    it("never shows the key, also when the CLI prints it", async () => {
+      // A Cursor-style key, built at run time so no scanner takes it for one.
+      const cursorLike = `key_${"a1".repeat(20)}`;
+      fake(
+        `cat >/dev/null; echo "Error: proxy rejected apiKey=$CURSOR_API_KEY" >&2; echo 'cached ${cursorLike}' >&2; exit 3`,
+      );
+      const error = await send();
+      expect(error).toContain("proxy rejected apiKey=[key]");
+      expect(error).not.toContain("wrong-key-36491");
+      expect(error).not.toContain(cursorLike);
+    });
+
     it("names the sign-in when the CLI has none", () => {
       expect(
         cursorCliFailureMessage({

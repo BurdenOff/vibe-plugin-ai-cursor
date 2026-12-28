@@ -144,7 +144,40 @@ const HOME_PATH = /(?:\/home\/|\/Users\/|[A-Za-z]:\\Users\\)[^/\\\s'"`]+/g;
  * the next step, and every other failure keeps the CLI's last lines without
  * colour codes, stack frames or home folders.
  */
-export function cursorCliFailureMessage(result: {
+export function cursorCliFailureMessage(
+  result: {
+    exitCode: number | null;
+    stdout: string;
+    stderr: string;
+  },
+  secrets: Array<string | undefined> = [],
+): string {
+  return withoutSecrets(failureText(result), secrets);
+}
+
+/** Cursor user API keys and the usual `sk-` style secret keys. */
+const KEY_PATTERNS = [/\bkey_[A-Za-z0-9]{32,}/g, /\bsk-[A-Za-z0-9_-]{20,}/g];
+
+/**
+ * The text with every known secret value and every recognisable API key
+ * replaced by `[key]`: a CLI can echo its configuration in an error, and the
+ * chat message must not carry the key (BOFF-36491).
+ */
+export function withoutSecrets(
+  text: string,
+  secrets: Array<string | undefined> = [],
+): string {
+  let out = text;
+  for (const secret of secrets) {
+    const value = secret?.trim();
+    // Very short values would blank out ordinary words.
+    if (value && value.length >= 8) out = out.split(value).join("[key]");
+  }
+  for (const pattern of KEY_PATTERNS) out = out.replace(pattern, "[key]");
+  return out;
+}
+
+function failureText(result: {
   exitCode: number | null;
   stdout: string;
   stderr: string;
@@ -936,6 +969,7 @@ class CursorCliAdapter implements ProviderAdapter {
       : prompt;
     const args = this.buildCliArgs(config);
 
+    const env = await this.buildEnv();
     const proc = Bun.spawn([resolveCursorAgentCmd(), ...args], {
       // The prompt and then end-of-input; never in the argument list, where
       // other local users could read it (BOFF-36239). A prompt that starts
@@ -944,7 +978,7 @@ class CursorCliAdapter implements ProviderAdapter {
       stdout: "pipe",
       stderr: "pipe",
       cwd: chosenWorkingDirectory(config) ?? process.cwd(),
-      env: await this.buildEnv(),
+      env,
       timeout: (config.providerConfig?.["timeoutMs"] as number) || 300_000,
     });
     // A cancelled request, an ended session or a stopped plugin aborts the
@@ -970,10 +1004,15 @@ class CursorCliAdapter implements ProviderAdapter {
     if (signal?.aborted) throw new Error("Request cancelled");
 
     if (exitCode !== 0 && !stdout) {
-      throw new Error(cursorCliFailureMessage({ exitCode, stdout, stderr }));
+      throw new Error(
+        cursorCliFailureMessage({ exitCode, stdout, stderr }, [
+          env["CURSOR_API_KEY"],
+        ]),
+      );
     }
 
-    const content = stdout.trim() || stderr.trim();
+    // Only stderr: a notice of the CLI, which may carry colour codes.
+    const content = stdout.trim() || stripAnsi(stderr).trim();
     // CLI does not provide real token counts; approximate from character lengths
     const inputTokens = Math.ceil(prompt.length / 4);
     const outputTokens = Math.ceil(content.length / 4);
