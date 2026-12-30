@@ -316,7 +316,8 @@ describe("CursorProvider", () => {
       provider.setMode!("cli");
       const caps = provider.getCapabilities!();
 
-      expect(caps.streaming).toBe(false);
+      // cursor-agent's stream-json output is read as it arrives (BOFF-36870).
+      expect(caps.streaming).toBe(true);
       expect(caps.vision).toBe(false);
       expect(caps.cancelSupport).toBe(false);
 
