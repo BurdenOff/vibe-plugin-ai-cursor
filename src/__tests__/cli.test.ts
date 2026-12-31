@@ -19,10 +19,16 @@ import { createPlugin } from "../index.js";
 const FAKE = `#!/bin/sh
 if [ "$1" = "--version" ]; then echo "2026.12.23-fake"; exit 0; fi
 argv="$*"
-model=""; force=no; prompt=""; trust=no; mode=""
+model=""; force=no; prompt=""; trust=no; mode=""; format=text; partial=no
 while [ $# -gt 0 ]; do
   case "$1" in
     --model) model="$2"; shift 2 ;;
+    --output-format)
+      if [ -n "$FAKE_OLD_CLI" ]; then echo "error: unknown option '$1'" >&2; exit 1; fi
+      format="$2"; shift 2 ;;
+    --stream-partial-output)
+      if [ -n "$FAKE_OLD_CLI" ]; then echo "error: unknown option '$1'" >&2; exit 1; fi
+      partial=yes; shift ;;
     --mode) mode="$2"; shift 2 ;;
     --force) force=yes; shift ;;
     --print) shift ;;
@@ -42,6 +48,33 @@ printf '%s' "$argv" > "$(pwd)/argv.txt"
 if [ "$model" = "broken" ]; then echo "unknown model" >&2; exit 4; fi
 if [ "$model" = "slow" ]; then echo $$ > "$(pwd)/cli.pid"; exec sleep 30; fi
 case "$*$prompt" in *synth-key*) echo "key leaked to argv" >&2; exit 9 ;; esac
+if [ "$format" = "stream-json" ]; then
+  if [ "$partial" != "yes" ]; then echo "partial output expected" >&2; exit 5; fi
+  printf '{"type":"system","subtype":"init","session_id":"s"}\\n'
+  if [ "$model" = "refused" ]; then echo "ActionRequiredError: Model unavailable on Free" >&2; exit 1; fi
+  if [ "$model" = "result-error" ]; then
+    printf '{"type":"assistant","timestamp_ms":1,"message":{"role":"assistant","content":[{"type":"text","text":"Working"}]}}\\n'
+    printf '{"type":"result","subtype":"error","is_error":true,"result":"Usage limit reached for key_%s"}\\n' "0123456789abcdef0123456789abcdef"
+    exit 0
+  fi
+  # Deltas over time; a JSON line and a UTF-8 character (e, acute) are split
+  # across two writes. Then the whole-segment repeat, a tool call, the second
+  # segment and the result, like cursor-agent 2026.09.
+  printf '{"type":"assistant","timestamp_ms":1,"message":{"role":"assistant","content":[{"type":"text","text":"Caf'
+  sleep 0.3
+  printf '\\303'
+  sleep 0.3
+  printf '\\251 opens"}]}}\\n'
+  sleep 0.3
+  printf '{"type":"assistant","timestamp_ms":2,"message":{"role":"assistant","content":[{"type":"text","text":" at 7."}]}}\\n'
+  printf '{"type":"assistant","timestamp_ms":3,"model_call_id":"m-0","message":{"role":"assistant","content":[{"type":"text","text":"Caf\\303\\251 opens at 7."}]}}\\n'
+  printf '{"type":"tool_call","subtype":"started","timestamp_ms":4}\\n'
+  sleep 0.3
+  printf '{"type":"assistant","timestamp_ms":5,"message":{"role":"assistant","content":[{"type":"text","text":" Bring %s."}]}}\\n' "$prompt"
+  printf '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":" Bring %s."}]}}\\n' "$prompt"
+  printf '{"type":"result","subtype":"success","is_error":false,"result":"Caf\\303\\251 opens at 7. Bring %s."}\\n' "$prompt"
+  exit 0
+fi
 if [ -n "$mode" ]; then printf 'mode=%s ' "$mode"; fi
 printf 'key=%s model=%s force=%s prompt=%s' "\${CURSOR_API_KEY:-none}" "$model" "$force" "$prompt"
 `;
@@ -249,19 +282,137 @@ describe.skipIf(process.platform === "win32")(
       rmSync(work, { recursive: true, force: true });
     });
 
-    it("streams the CLI reply as one text chunk followed by done", async () => {
+    it("streams the CLI reply while it is written (BOFF-36870)", async () => {
       const { plugin, hs, ai } = await start();
       const session = await ai.createSession({
         name: "cli-stream",
         agentType: "cursor",
         workingDirectory: dir,
       });
-      const chunks: { type: string; content: string }[] = [];
-      const reply = await ai.streamPrompt!(session.id, "hi", undefined, (c) =>
+      const chunks: { type: string; content: string; at: number }[] = [];
+      const started = Date.now();
+      const reply = await ai.streamPrompt!(session.id, "tea", undefined, (c) =>
+        chunks.push({ ...c, at: Date.now() - started }),
+      );
+      const text = chunks.filter((c) => c.type === "text");
+      // Several pieces, spread over the run, not one piece at the end.
+      expect(text.length).toBeGreaterThanOrEqual(3);
+      expect(text.at(-1)!.at - text[0]!.at).toBeGreaterThanOrEqual(300);
+      // The split character arrives whole, and the pieces add up to the
+      // CLI's own result: no repeated segment, nothing lost.
+      expect(text.map((c) => c.content).join("")).toBe(
+        "Caf\u00e9 opens at 7. Bring tea.",
+      );
+      expect(reply.content).toBe("Caf\u00e9 opens at 7. Bring tea.");
+      expect(chunks.at(-1)?.type).toBe("done");
+      expect(
+        (ai.getCapabilities as () => { streaming: boolean })().streaming,
+      ).toBe(true);
+      await plugin.onServerStop?.(hs);
+    });
+
+    it("answers in one piece with a cursor-agent that cannot stream", async () => {
+      const { plugin, hs, ai } = await start();
+      process.env["FAKE_OLD_CLI"] = "1";
+      try {
+        const session = await ai.createSession({
+          name: "cli-old",
+          agentType: "cursor",
+          workingDirectory: dir,
+        });
+        const chunks: { type: string; content: string }[] = [];
+        const reply = await ai.streamPrompt!(session.id, "hi", undefined, (c) =>
+          chunks.push(c),
+        );
+        expect(reply.content).toBe("key=none model= force=no prompt=hi");
+        expect(chunks).toEqual([
+          { type: "text", content: "key=none model= force=no prompt=hi" },
+          { type: "done", content: "" },
+        ]);
+      } finally {
+        delete process.env["FAKE_OLD_CLI"];
+      }
+      await plugin.onServerStop?.(hs);
+    });
+
+    it("reports a refused streamed run with the CLI's message, not its JSON", async () => {
+      const { plugin, hs, ai } = await start();
+      const session = await ai.createSession({
+        name: "cli-refused",
+        agentType: "cursor",
+        model: "refused",
+        workingDirectory: dir,
+      });
+      const err = await ai.streamPrompt!(
+        session.id,
+        "x",
+        undefined,
+        () => {},
+      ).then(
+        () => null,
+        (e: unknown) => e as Error,
+      );
+      expect(err?.message).toContain("Model unavailable on Free");
+      expect(err?.message).not.toContain('"type"');
+      await plugin.onServerStop?.(hs);
+    });
+
+    it("fails a streamed run whose result reports an error, also with text", async () => {
+      const { plugin, hs, ai } = await start();
+      const session = await ai.createSession({
+        name: "cli-result-error",
+        agentType: "cursor",
+        model: "result-error",
+        workingDirectory: dir,
+      });
+      const chunks: Array<{ type: string }> = [];
+      const err = await ai.streamPrompt!(session.id, "x", undefined, (c) =>
+        chunks.push(c),
+      ).then(
+        () => null,
+        (e: unknown) => e as Error,
+      );
+      expect(err?.message).toBe(
+        "Cursor CLI reported an error: Usage limit reached for [key]",
+      );
+      // The key in the CLI's message never reaches the chat.
+      expect(err?.message).not.toContain("0123456789abcdef");
+      expect(chunks.some((c) => c.type === "done")).toBe(false);
+      await plugin.onServerStop?.(hs);
+    });
+
+    it("stops a streamed run when the request is cancelled", async () => {
+      const { plugin, hs, ai } = await start();
+      const work = mkdtempSync(join(tmpdir(), "vibe-cursor-stream-cancel-"));
+      const session = await ai.createSession({
+        name: "cli-stream-cancel",
+        agentType: "cursor",
+        model: "slow",
+        workingDirectory: work,
+      });
+      const chunks: { type: string }[] = [];
+      const pending = ai.streamPrompt!(session.id, "wait", undefined, (c) =>
         chunks.push(c),
       );
-      expect(reply.content).toContain("key=none");
-      expect(chunks.map((c) => c.type)).toEqual(["text", "done"]);
+      const pidFile = join(work, "cli.pid");
+      for (let i = 0; i < 100 && !existsSync(pidFile); i++) {
+        await Bun.sleep(20);
+      }
+      const pid = Number(readFileSync(pidFile, "utf8").trim());
+      await ai.cancelRequest?.(session.id);
+      await expect(pending).rejects.toThrow("Request cancelled");
+      let alive = true;
+      for (let i = 0; i < 100 && alive; i++) {
+        try {
+          process.kill(pid, 0);
+          await Bun.sleep(20);
+        } catch {
+          alive = false;
+        }
+      }
+      expect(alive).toBe(false);
+      expect(chunks.some((c) => c.type === "text")).toBe(false);
+      rmSync(work, { recursive: true, force: true });
       await plugin.onServerStop?.(hs);
     });
 

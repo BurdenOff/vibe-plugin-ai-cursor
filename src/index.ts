@@ -14,6 +14,11 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { Elysia } from "elysia";
+import {
+  LineSplitter,
+  parseCursorStreamLine,
+  TrimmedTextForwarder,
+} from "./stream-json.js";
 import type {
   HostServices,
   VibePlugin,
@@ -206,7 +211,12 @@ function failureText(result: {
   const hint = /workspace trust required/i.test(output)
     ? ` ${WORKSPACE_TRUST_HINT}`
     : "";
-  return `${DISPLAY_NAME} CLI exited with code ${result.exitCode}${tail ? `: ${tail}` : "."}${hint}`;
+  // A run can end with exit code 0 and still report an error in its result.
+  const head =
+    result.exitCode === 0
+      ? `${DISPLAY_NAME} CLI reported an error`
+      : `${DISPLAY_NAME} CLI exited with code ${result.exitCode}`;
+  return `${head}${tail ? `: ${tail}` : "."}${hint}`;
 }
 
 interface AISession {
@@ -1041,11 +1051,116 @@ class CursorCliAdapter implements ProviderAdapter {
     durationMs: number;
     metadata?: Record<string, unknown>;
   }> {
-    // CLI does not support true streaming; run full prompt then emit chunks
-    const result = await this.sendPrompt(prompt, config, signal);
-    onChunk({ type: "text", content: result.content });
+    if (signal?.aborted) throw new Error("Request cancelled");
+    const startTime = Date.now();
+    const finalPrompt = config.systemPrompt
+      ? `${config.systemPrompt}\n\n${prompt}`
+      : prompt;
+    // The reply as the CLI writes it: one JSON event per line, the text in
+    // small pieces (BOFF-36870). The prompt still goes on stdin.
+    const args = [
+      ...this.buildCliArgs(config),
+      "--output-format",
+      "stream-json",
+      "--stream-partial-output",
+    ];
+    const env = await this.buildEnv();
+    const proc = Bun.spawn([resolveCursorAgentCmd(), ...args], {
+      stdin: new TextEncoder().encode(finalPrompt),
+      stdout: "pipe",
+      stderr: "pipe",
+      cwd: chosenWorkingDirectory(config) ?? process.cwd(),
+      env,
+      timeout: (config.providerConfig?.["timeoutMs"] as number) || 300_000,
+    });
+    const onAbort = (): void => {
+      proc.kill();
+    };
+    signal?.addEventListener("abort", onAbort);
+
+    const forwarder = new TrimmedTextForwarder((text) => {
+      // Nothing reaches the chat after Stop.
+      if (!signal?.aborted) onChunk({ type: "text", content: text });
+    });
+    const splitter = new LineSplitter();
+    const stderrText = new Response(proc.stderr).text();
+    let resultText: string | null = null;
+    let resultIsError = false;
+    let exitCode: number;
+    const handle = (lines: string[]): void => {
+      for (const line of lines) {
+        const event = parseCursorStreamLine(line);
+        if (event.kind === "delta") forwarder.push(event.text);
+        else if (event.kind === "result") {
+          resultText = event.text;
+          resultIsError = event.isError;
+        }
+      }
+    };
+    try {
+      for await (const piece of proc.stdout as ReadableStream<Uint8Array>) {
+        if (signal?.aborted) break;
+        handle(splitter.push(piece));
+      }
+      if (!signal?.aborted) handle(splitter.finish());
+      exitCode = await proc.exited;
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+    }
+    if (signal?.aborted) throw new Error("Request cancelled");
+    const stderr = await stderrText;
+    const durationMs = Date.now() - startTime;
+
+    // An older cursor-agent without these options: answer the old way.
+    if (
+      exitCode !== 0 &&
+      resultText === null &&
+      !forwarder.text &&
+      /unknown option|unrecognized option|output-format|stream-partial-output/i.test(
+        stderr,
+      )
+    ) {
+      const whole = await this.sendPrompt(prompt, config, signal);
+      if (whole.content) onChunk({ type: "text", content: whole.content });
+      onChunk({ type: "done", content: "" });
+      return whole;
+    }
+
+    const finalText = (resultText ?? forwarder.text).trim();
+    if (resultIsError) {
+      // The CLI reports a failed run; its `result` is the reason, not a
+      // reply. Shown through the same sanitizer as other failures.
+      throw new Error(
+        cursorCliFailureMessage(
+          { exitCode, stdout: resultText ?? "", stderr },
+          [env["CURSOR_API_KEY"]],
+        ),
+      );
+    }
+    if (exitCode !== 0 && !finalText) {
+      // The event lines on stdout are no message for the user.
+      throw new Error(
+        cursorCliFailureMessage({ exitCode, stdout: "", stderr }, [
+          env["CURSOR_API_KEY"],
+        ]),
+      );
+    }
+    // Only stderr: a notice of the CLI, which may carry colour codes.
+    const content = finalText || stripAnsi(stderr).trim();
+    // Sends what the final reply has beyond the streamed text. The stream
+    // pieces add up to the CLI's own `result`, so the saved reply equals it.
+    forwarder.finish(content);
     onChunk({ type: "done", content: "" });
-    return result;
+
+    const model = config.model || DEFAULT_MODEL;
+    return {
+      content,
+      model,
+      inputTokens: Math.ceil(prompt.length / 4),
+      outputTokens: Math.ceil(content.length / 4),
+      durationMs,
+      metadata: { exitCode, provider: PROVIDER_NAME, mode: "cli" },
+    };
   }
 
   async healthCheck(): Promise<{ ok: boolean; message?: string }> {
@@ -1428,7 +1543,9 @@ class CursorProvider implements AIAgentProvider {
   getCapabilities(): AIProviderCapabilities {
     const mode = this.getMode();
     return {
-      streaming: mode === "sdk",
+      // SDK runs stream their events; CLI runs read the stream-json output
+      // of cursor-agent (BOFF-36870).
+      streaming: true,
       // Attached files are added to the prompt as text, so no image input.
       vision: false,
       fileAttachments: true,
