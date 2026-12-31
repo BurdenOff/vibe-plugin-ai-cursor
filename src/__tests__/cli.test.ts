@@ -52,6 +52,11 @@ if [ "$format" = "stream-json" ]; then
   if [ "$partial" != "yes" ]; then echo "partial output expected" >&2; exit 5; fi
   printf '{"type":"system","subtype":"init","session_id":"s"}\\n'
   if [ "$model" = "refused" ]; then echo "ActionRequiredError: Model unavailable on Free" >&2; exit 1; fi
+  if [ "$model" = "result-error" ]; then
+    printf '{"type":"assistant","timestamp_ms":1,"message":{"role":"assistant","content":[{"type":"text","text":"Working"}]}}\\n'
+    printf '{"type":"result","subtype":"error","is_error":true,"result":"Usage limit reached for key_%s"}\\n' "0123456789abcdef0123456789abcdef"
+    exit 0
+  fi
   # Deltas over time; a JSON line and a UTF-8 character (e, acute) are split
   # across two writes. Then the whole-segment repeat, a tool call, the second
   # segment and the result, like cursor-agent 2026.09.
@@ -349,6 +354,30 @@ describe.skipIf(process.platform === "win32")(
       );
       expect(err?.message).toContain("Model unavailable on Free");
       expect(err?.message).not.toContain('"type"');
+      await plugin.onServerStop?.(hs);
+    });
+
+    it("fails a streamed run whose result reports an error, also with text", async () => {
+      const { plugin, hs, ai } = await start();
+      const session = await ai.createSession({
+        name: "cli-result-error",
+        agentType: "cursor",
+        model: "result-error",
+        workingDirectory: dir,
+      });
+      const chunks: Array<{ type: string }> = [];
+      const err = await ai.streamPrompt!(session.id, "x", undefined, (c) =>
+        chunks.push(c),
+      ).then(
+        () => null,
+        (e: unknown) => e as Error,
+      );
+      expect(err?.message).toBe(
+        "Cursor CLI reported an error: Usage limit reached for [key]",
+      );
+      // The key in the CLI's message never reaches the chat.
+      expect(err?.message).not.toContain("0123456789abcdef");
+      expect(chunks.some((c) => c.type === "done")).toBe(false);
       await plugin.onServerStop?.(hs);
     });
 

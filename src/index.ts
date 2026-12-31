@@ -211,7 +211,12 @@ function failureText(result: {
   const hint = /workspace trust required/i.test(output)
     ? ` ${WORKSPACE_TRUST_HINT}`
     : "";
-  return `${DISPLAY_NAME} CLI exited with code ${result.exitCode}${tail ? `: ${tail}` : "."}${hint}`;
+  // A run can end with exit code 0 and still report an error in its result.
+  const head =
+    result.exitCode === 0
+      ? `${DISPLAY_NAME} CLI reported an error`
+      : `${DISPLAY_NAME} CLI exited with code ${result.exitCode}`;
+  return `${head}${tail ? `: ${tail}` : "."}${hint}`;
 }
 
 interface AISession {
@@ -1122,7 +1127,17 @@ class CursorCliAdapter implements ProviderAdapter {
     }
 
     const finalText = (resultText ?? forwarder.text).trim();
-    if ((exitCode !== 0 || resultIsError) && !finalText) {
+    if (resultIsError) {
+      // The CLI reports a failed run; its `result` is the reason, not a
+      // reply. Shown through the same sanitizer as other failures.
+      throw new Error(
+        cursorCliFailureMessage(
+          { exitCode, stdout: resultText ?? "", stderr },
+          [env["CURSOR_API_KEY"]],
+        ),
+      );
+    }
+    if (exitCode !== 0 && !finalText) {
       // The event lines on stdout are no message for the user.
       throw new Error(
         cursorCliFailureMessage({ exitCode, stdout: "", stderr }, [
